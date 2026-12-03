@@ -106,6 +106,7 @@ class StatsPanel : public zCView {
     std::array<Box, 2> tabs{};
     std::vector<Box> sectionRules;
     Box closeButton;
+    bool closeHovered = false;
     int divider = 0;
     int headerY = 0;
     bool dirty = true;
@@ -198,9 +199,7 @@ class StatsPanel : public zCView {
 
         const int closeRight = bounds.right - margin;
         headerY = bounds.top + margin + line + 2;
-        closeButton = {closeRight - Width("Esc") - 2 * gutter, bounds.top + margin / 2,
-                       closeRight + gutter, headerY};
-        Text(closeRight, bounds.top + margin, "Esc", closeButton.Width(), BronzeInk, true);
+        closeButton = {closeRight - line - 8, bounds.top + margin, closeRight, headerY - 2};
 
         for (int i = 0; i < (split ? 2 : 1); ++i) {
             const auto& pane = panes[i];
@@ -231,6 +230,20 @@ class StatsPanel : public zCView {
         Place(solid, box);
         solid.SetColor(Ink(ink));
         solid.Blit();
+    }
+
+    void DrawCloseButton() {
+        const auto ink = closeHovered ? ValueInk : BronzeInk;
+        const int size = std::clamp(closeButton.Height() * 2 / 3, 8, 20);
+        const int stroke = size >= 11 ? 2 : 1;
+        const int x = closeButton.left + (closeButton.Width() - size) / 2;
+        const int y = closeButton.top + (closeButton.Height() - size) / 2;
+        const int diagonal = size - stroke;
+        for (int i = 0; i <= diagonal; ++i) {
+            DrawSolid({x + i, y + i, x + i + stroke, y + i + stroke}, ink);
+            const int right = x + diagonal - i;
+            DrawSolid({right, y + i, right + stroke, y + i + stroke}, ink);
+        }
     }
 
 public:
@@ -291,6 +304,7 @@ public:
     }
 
     bool CloseAt(POINT p) const { return closeButton.Contains(p); }
+    void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
     bool HasPages() const { return paged; }
 
     std::optional<int> PageAt(POINT p) const {
@@ -331,6 +345,7 @@ public:
             DrawSolid(tracks[i], LineInk);
             DrawSolid(thumbs[i], BronzeInk);
         }
+        DrawCloseButton();
         zrenderer->SetAlphaBlendSource(oldSource);
     }
 
@@ -471,14 +486,16 @@ public:
             ready = panel.Open(primary, odysseePage);
         }
         if (!ready || !panel.Update()) return false;
+        POINT desktop{};
+        const auto point = cursorActive && StatsMouse::HasFocus(window) && GetCursorPos(&desktop)
+            ? ScreenPoint(desktop) : std::nullopt;
+        panel.UpdateHover(point);
         panel.DrawItems();
-        if (cursorActive && StatsMouse::HasFocus(window)) {
+        if (point) {
             CURSORINFO info{};
             info.cbSize = sizeof(info);
-            POINT desktop{};
-            if ((!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) || !info.hCursor)
-                && GetCursorPos(&desktop)) {
-                if (const auto p = ScreenPoint(desktop)) panel.DrawFallbackCursor(*p);
+            if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) || !info.hCursor) {
+                panel.DrawFallbackCursor(*point);
             }
         }
         return true;
