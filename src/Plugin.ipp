@@ -2,7 +2,9 @@
 #include "status_layout.hpp"
 
 #include <array>
+#include <cstdint>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 namespace GOTHIC_NAMESPACE {
@@ -92,9 +94,262 @@ zCOLOR Ink(unsigned long value) {
     return color;
 }
 
+enum class HintStat { Training, Armor, Diving, Experience, MagicKnowledge, Lockpicking };
+
+struct Hint {
+    HintStat stat;
+    int counter = 0;
+};
+
+std::optional<Hint> StatForHint(std::string_view id, bool odyssee, bool standardTraining) {
+    if (standardTraining) {
+        if (id == "MENU_ITEM_ATTRIBUTE_1_TITLE") return Hint{HintStat::Training, 81};
+        if (id == "MENU_ITEM_ATTRIBUTE_2_TITLE") return Hint{HintStat::Training, 82};
+        if (id == "MENU_ITEM_TALENT_1_TITLE") return Hint{HintStat::Training, 84};
+        if (id == "MENU_ITEM_TALENT_2_TITLE") return Hint{HintStat::Training, 85};
+        if (id == "MENU_ITEM_TALENT_3_TITLE") return Hint{HintStat::Training, 86};
+        if (id == "MENU_ITEM_TALENT_4_TITLE") return Hint{HintStat::Training, 87};
+    }
+    if (id == "MENU_ITEM_ARMOR_1_TITLE") return Hint{HintStat::Armor};
+    if (id == "MENU_ITEM_EXP_TITLE") return Hint{HintStat::Experience};
+    if (odyssee) {
+        if (id == "MENU_ITEM_ATTRIBUTE_8_TITLE") return Hint{HintStat::Diving};
+        if (id == "MENU_ITEM_ATTRIBUTE_5_TITLE") return Hint{HintStat::MagicKnowledge};
+        if (id == "MENU_ITEM_TALENT_5_TITLE") return Hint{HintStat::Lockpicking};
+    }
+    return std::nullopt;
+}
+
+std::optional<int> ScriptInt(const char* name) {
+    auto* symbol = parser ? parser->GetSymbol(zSTRING(name)) : nullptr;
+    if (!symbol || symbol->type != zPAR_TYPE_INT || symbol->ele != 1
+        || symbol->HasFlag(zPAR_FLAG_CLASSVAR)) return std::nullopt;
+    int value = 0;
+    symbol->GetValue(value, 0);
+    return value;
+}
+
+bool VerifiedOdysseeDifficulty() {
+    auto* function = parser ? parser->GetSymbol("DIFFICULTY_SELECT_FUNC") : nullptr;
+    if (!function || function->type != zPAR_TYPE_FUNC || !function->HasFlag(zPAR_FLAG_CONST)) return false;
+    int start = -1;
+    function->GetStackPos(start, 0);
+    constexpr int length = 1013;
+    if (start != 2609165 || !parser->stack.stack || parser->stack.stacksize < start + length) return false;
+    std::uint32_t hash = 2166136261u;
+    for (int i = 0; i < length; ++i) hash = (hash ^ parser->stack.stack[start + i]) * 16777619u;
+    return hash == 0x51d58efb;
+}
+
+std::optional<int> ReadOdysseeDifficulty() {
+    constexpr std::array attributes{50, 70, 100, 120, 140};
+    constexpr std::array protection{50, 60, 100, 110, 125};
+    constexpr std::array flags{"DIFFICULTYSEHRLEICHT", "DIFFICULTYLEICHT", "DIFFICULTYMITTEL",
+                               "DIFFICULTYSCHWER", "DIFFICULTYSEHRSCHWER"};
+    const auto index = ScriptInt("DIFFICULTYINT");
+    if (!index || *index < 0 || *index >= static_cast<int>(flags.size())
+        || ScriptInt("DIFFICULTY_ATTRIBUTE") != attributes[*index]
+        || ScriptInt("DIFFICULTY_PROTECTION") != protection[*index]) return std::nullopt;
+    for (int i = 0; i < static_cast<int>(flags.size()); ++i) {
+        if (ScriptInt(flags[i]) != static_cast<int>(i == *index)) return std::nullopt;
+    }
+    return index;
+}
+
+bool loadedSave = false;
+std::optional<int> savedDifficulty;
+std::optional<int>* difficultyBeingLoaded = nullptr;
+
+int __fastcall ReadStatusGlobals(zCParser*, void*, zCArchiver&);
+auto StatusGlobalsHook = Union::CreateHook(
+    SIGNATURE_OF(&zCParser::LoadGlobalVars), &ReadStatusGlobals, Union::HookType::Hook_Detours);
+
+int __fastcall ReadStatusGlobals(zCParser* self, void* edx, zCArchiver& archive) {
+    const int result = StatusGlobalsHook(self, edx, archive);
+    if (difficultyBeingLoaded && self == parser && archive.InSaveGame() && VerifiedOdysseeDifficulty()) {
+        // Snapshot what the archive restored before world init can reapply the INI.
+        *difficultyBeingLoaded = ReadOdysseeDifficulty();
+    }
+    return result;
+}
+
+void __fastcall LoadStatusSave(oCGame*, void*, int, int);
+auto StatusLoadHook = Union::CreateHook(
+    SIGNATURE_OF(&oCGame::LoadSavegame), &LoadStatusSave, Union::HookType::Hook_Detours);
+
+void __fastcall LoadStatusSave(oCGame* game, void* edx, int slot, int globals) {
+    if (game != ogame || !globals) {
+        StatusLoadHook(game, edx, slot, globals);
+        return;
+    }
+    std::optional<int> next;
+    auto* previous = std::exchange(difficultyBeingLoaded, &next);
+    StatusLoadHook(game, edx, slot, globals);
+    difficultyBeingLoaded = previous;
+    loadedSave = true;
+    savedDifficulty = next;
+}
+
+void __fastcall StartStatusGame(oCGame*, void*, int, const zSTRING&);
+auto StatusStartHook = Union::CreateHook(
+    SIGNATURE_OF(&oCGame::LoadGame), &StartStatusGame, Union::HookType::Hook_Detours);
+
+void __fastcall StartStatusGame(oCGame* game, void* edx, int slot, const zSTRING& world) {
+    if (game == ogame && !difficultyBeingLoaded) {
+        loadedSave = false;
+        savedDifficulty.reset();
+    }
+    StatusStartHook(game, edx, slot, world);
+}
+
+void RestoreTrainingColumns(std::vector<Cell>& cells, const oCNpc& hero) {
+    // Odyssee's script-driven training cells may still be empty during the capture.
+    constexpr std::array totals{"MENU_ITEM_ATTRIBUTE_1", "MENU_ITEM_ATTRIBUTE_2", "MENU_ITEM_ATTRIBUTE_3"};
+    for (std::size_t i = 0; i < totals.size(); ++i) {
+        const std::string id = std::string(totals[i]) + "_SKILL";
+        const std::string learned = std::to_string(hero.aiscriptvars[81 + i]);
+        const auto native = std::ranges::find(cells, id, &Cell::id);
+        if (native != cells.end()) {
+            native->text = learned;
+        } else if (const auto total = std::ranges::find(cells, totals[i], &Cell::id); total != cells.end()) {
+            cells.push_back({total->x - 500, total->y, id, learned, false, false});
+        }
+    }
+}
+
+std::string MenuText(bool russian, const wchar_t* ru, const char* en) {
+    if (!russian) return en;
+    const int size = WideCharToMultiByte(1251, 0, ru, -1, nullptr, 0, nullptr, nullptr);
+    if (size <= 0) return en;
+    std::string text(size, '\0');
+    if (!WideCharToMultiByte(1251, 0, ru, -1, text.data(), size, nullptr, nullptr)) return en;
+    text.pop_back();
+    return text;
+}
+
+void RestoreSavedDifficulty(std::vector<Cell>& cells) {
+    const auto title = std::ranges::find(cells, "MENU_ITEM_ATTRIBUTE_30_TITLE", &Cell::id);
+    if (title == cells.end() || title->text != MenuText(true, L"Сложность", "")) return;
+    constexpr std::array labels{L"Легко", L"Норма", L"Смелый(Средний)", L"Тяжело", L"Легенда"};
+    const auto difficulty = VerifiedOdysseeDifficulty()
+        ? (loadedSave ? savedDifficulty : ReadOdysseeDifficulty()) : std::nullopt;
+    auto label = difficulty ? MenuText(true, labels[*difficulty], "-") : "-";
+    const auto value = std::ranges::find(cells, "MENU_ITEM_ATTRIBUTE_30", &Cell::id);
+    if (value != cells.end()) value->text = std::move(label);
+    else cells.push_back({title->x + 1, title->y, "MENU_ITEM_ATTRIBUTE_30", std::move(label), false, false});
+}
+
+std::optional<std::string> NextOdysseeTalent(oCNpc& hero, bool strength, bool russian) {
+    const auto difficulty = ScriptInt("DIFFICULTYINT");
+    if (!difficulty || *difficulty < 0 || *difficulty > 2) return std::nullopt;
+
+    struct Talent {
+        const char* flag;
+        const wchar_t* russianName;
+        const char* englishName;
+        int threshold;
+    };
+    constexpr std::array melee{
+        Talent{"STARKERSCHWERTKAEMPFERGELERNT", L"Сильный боец меча", "Strong Swordsman", 70},
+        Talent{"SCHWERTMEISTERGELERNT", L"Мастер меча", "Sword Master", 90},
+        Talent{"ORKTOETERGELERNT", L"Убийца орков", "Orc Slayer", 120},
+    };
+    constexpr std::array ranged{
+        Talent{"WILDJAEGERGELERNT", L"Дикий охотник", "Wild Hunter", 70},
+        Talent{"MEISTERSCHUETZEGELERNT", L"Мастер стрельбы", "Master Marksman", 90},
+        Talent{"ORKJAEGERGELERNT", L"Охотник на орков", "Orc Hunter", 120},
+    };
+
+    for (const auto& talent : strength ? melee : ranged) {
+        const auto learned = ScriptInt(talent.flag);
+        if (!learned) return std::nullopt;
+        if (*learned != 0) continue;
+        const int missing = talent.threshold - hero.GetAttribute(strength ? NPC_ATR_STRENGTH : NPC_ATR_DEXTERITY);
+        auto text = MenuText(russian, talent.russianName, talent.englishName);
+        if (missing <= 0) return text + MenuText(russian, L"  стат набран", "  stat met");
+        const auto stat = strength ? MenuText(russian, L" силы", " strength")
+                                   : MenuText(russian, L" ловкости", " dexterity");
+        return text + MenuText(russian, L"  еще ", "  need ") + std::to_string(missing) + stat;
+    }
+    return std::nullopt;
+}
+
+std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian) {
+    std::vector<std::string> lines;
+    const auto label = [russian](const wchar_t* ru, const char* en) { return MenuText(russian, ru, en); };
+    const auto add = [&](const wchar_t* ru, const char* en, auto value, std::string suffix = {}) {
+        lines.push_back(label(ru, en) + "  " + std::to_string(value) + suffix);
+    };
+
+    switch (hint.stat) {
+    case HintStat::Training: {
+        const int learned = hero.aiscriptvars[hint.counter];
+        constexpr std::array thresholds{30, 60, 90, 120};
+        const auto next = std::ranges::upper_bound(thresholds, learned);
+        if (next == thresholds.end()) {
+            lines.push_back(label(L"Дальше цена не растет", "No further price increases"));
+        } else {
+            add(L"До подорожания", "Until the price increases", *next - learned);
+        }
+        if (hint.counter == 81 || hint.counter == 82) {
+            if (auto talent = NextOdysseeTalent(hero, hint.counter == 81, russian)) {
+                lines.push_back(std::move(*talent));
+            }
+        }
+        break;
+    }
+    case HintStat::Experience:
+        if (hero.experience_points_next_level > 0) {
+            const auto remaining = hero.experience_points_next_level -
+                (std::min)(hero.experience_points, hero.experience_points_next_level);
+            add(L"До следующего уровня", "To next level", remaining, label(L" опыта", " XP"));
+        }
+        break;
+    case HintStat::MagicKnowledge:
+        if (const auto knowledge = ScriptInt("WISSENLP")) {
+            lines.push_back(label(L"Бонус к урону до защиты", "Bonus damage before armor"));
+            lines.push_back(label(L"Ледяная стрела  +", "Ice Bolt  +") + std::to_string(*knowledge / 4));
+            lines.push_back(label(L"Удар молнии  +", "Lightning  +") + std::to_string(*knowledge / 2));
+        }
+        break;
+    case HintStat::Lockpicking: {
+        const int dex = hero.GetAttribute(NPC_ATR_DEXTERITY);
+        add(L"Поломка отмычки при ошибке", "Lockpick breaks on error", 100 - std::clamp(dex, 0, 100), "%");
+        constexpr std::array thresholds{60, 130, 200, 250};
+        for (int i = 3; i >= 0; --i) {
+            const std::string flag = "TALENT_SCHLOESSERKNACKEN" + std::to_string(i + 2);
+            if (ScriptInt(flag.c_str()) != 1) continue;
+            const int missing = thresholds[i] - dex;
+            if (missing > 0) {
+                lines.push_back(label(L"До замков ", "Locks ") + std::to_string(i + 2) +
+                    label(L" уровня  еще ", "  need ") + std::to_string(missing) +
+                    label(L" ловкости", " dexterity"));
+            }
+            break;
+        }
+        break;
+    }
+    case HintStat::Armor:
+        add(L"От рубящего", "Edge protection", hero.GetProtectionByIndex(oEDamageIndex_Edge));
+        add(L"От дробящего", "Blunt protection", hero.GetProtectionByIndex(oEDamageIndex_Blunt));
+        break;
+    case HintStat::Diving: {
+        float swim = 0.0f, capacity = 0.0f, remaining = 0.0f;
+        hero.GetSwimDiveTime(swim, capacity, remaining);
+        if (capacity >= 1000.0f && capacity <= 3600000.0f) {
+            add(L"Запас воздуха", "Air capacity", static_cast<int>(capacity / 1000.0f),
+                label(L" сек.", " sec."));
+        }
+        break;
+    }
+    }
+    return lines;
+}
+
 class StatsPanel : public zCView {
     zCView solid{0, 0, 8, 8};
     zCView cursor{0, 0, 8, 8};
+    zCView hintText{0, 0, 8, 8};
     std::array<std::vector<Cell>, 2> pages;
     int activePage = 0, maxLines = 0;
     bool paged = false, initialized = false;
@@ -111,30 +366,44 @@ class StatsPanel : public zCView {
     int headerY = 0;
     bool dirty = true;
     bool hasCyrillicFont = false;
+    bool odyssee = false, standardTraining = false;
+
+    struct HintRow {
+        Box bounds;
+        Hint hint;
+        const Cell* title;
+    };
+    std::vector<HintRow> hintRows;
+    const HintRow* hovered = nullptr;
+    bool hintPrepared = false;
+    Box hintBox;
 
     int Width(const std::string& text) {
         return GetFont()->GetFontX(zSTRING(text.c_str()));
     }
 
-    void Text(int x, int y, const std::string& source, int limit,
-              unsigned long ink, bool alignRight = false) {
+    int Text(int x, int y, const std::string& source, int limit,
+             unsigned long ink, bool alignRight = false) {
         std::string text = source;
         if (hasCyrillicFont) {
             std::replace(text.begin(), text.end(), '\xA8', '\xC5');
             std::replace(text.begin(), text.end(), '\xB8', '\xE5');
         }
-        if (Width(text) > limit) {
+        int width = Width(text);
+        if (width > limit) {
             const int dots = Width("...");
-            if (dots >= limit) return;
+            if (dots >= limit) return 0;
             while (!text.empty() && Width(text) + dots > limit) text.pop_back();
             text += "...";
+            width = Width(text);
         }
-        if (alignRight) x -= Width(text);
+        if (alignRight) x -= width;
         const zSTRING line(text.c_str());
         auto color = Ink(ink);
         auto shadow = Ink(0xFF0A0907);
         CreateText(anx(x - bounds.left), any(y - bounds.top), line, 0.0f, color, FALSE, TRUE);
         CreateText(anx(x - bounds.left + 1), any(y - bounds.top + 1), line, 0.0f, shadow, FALSE, TRUE);
+        return width;
     }
 
     void PaintPane(const Pane& pane, int index, Box box, int line, int gutter) {
@@ -166,6 +435,7 @@ class StatsPanel : public zCView {
             for (int& width : valueWidths) width = (std::max)(1, width * available / totalWidth);
         }
 
+        const int labelHeight = (std::min)(line, GetFont()->GetFontY());
         for (int i = first[index]; i < rows && i < first[index] + visible; ++i) {
             const auto& row = pane.rows[i];
             const int y = box.top + (i - first[index]) * line;
@@ -177,13 +447,21 @@ class StatsPanel : public zCView {
                 Text(valueX, y, row[row.size() - 1 - j]->text, valueWidths[j], ValueInk, true);
                 valueX -= valueWidths[j] + gutter;
             }
-            Text(box.left, y, row.front()->text, valueX - box.left,
-                 row.front()->heading ? BronzeInk : TextInk);
+            const auto* label = row.front();
+            const int labelWidth = Text(box.left, y, label->text, valueX - box.left,
+                                        label->heading ? BronzeInk : TextInk);
+            if (labelWidth <= 0) continue;
+            if (const auto hint = StatForHint(label->id, odyssee, standardTraining)) {
+                hintRows.push_back({{box.left, y, box.left + labelWidth, (std::min)(box.bottom, y + labelHeight)},
+                                    *hint, label});
+            }
         }
     }
 
     void Paint() {
         ClrPrintwin();
+        ClearHover();
+        hintRows.clear();
         bodies = {};
         tracks = {};
         thumbs = {};
@@ -246,6 +524,49 @@ class StatsPanel : public zCView {
         }
     }
 
+    void ClearHover() {
+        hovered = nullptr;
+        hintPrepared = false;
+        hintBox = {};
+    }
+
+    void BuildHint(const HintRow& row, oCNpc& hero) {
+        const auto details = HintLines(row.hint, hero, hasCyrillicFont);
+        if (details.empty() || !solid.backTex) return;
+        const int padding = (std::max)(8, CharStats::PanelMargin(screen->psizey) / 2);
+        const int line = CharStats::LineHeight(GetFont()->GetFontY());
+        const int maxWidth = (std::min)(screen->psizex - 2 * padding, bounds.Width());
+        std::vector<std::string> lines{row.title->text};
+        for (auto detail : details) {
+            while (Width(detail) > maxWidth - 2 * padding) {
+                auto cut = detail.find_last_of(' ');
+                while (cut != std::string::npos && cut > 0
+                       && Width(detail.substr(0, cut)) > maxWidth - 2 * padding) {
+                    cut = detail.find_last_of(' ', cut - 1);
+                }
+                if (cut == std::string::npos || cut == 0) return;
+                lines.push_back(detail.substr(0, cut));
+                detail.erase(0, cut + 1);
+            }
+            lines.push_back(std::move(detail));
+        }
+        int width = 0;
+        for (const auto& text : lines) width = (std::max)(width, Width(text));
+        width += 2 * padding;
+        const int height = 2 * padding + line * static_cast<int>(lines.size());
+        if (width > maxWidth || height > screen->psizey - 2 * padding) return;
+        hintBox = {0, 0, width, height};
+        Place(hintText, hintBox);
+        hintText.ClrPrintwin();
+        int textY = padding;
+        for (const auto& text : lines) {
+            auto ink = Ink(textY == padding ? BronzeInk : TextInk);
+            hintText.CreateText(hintText.anx(padding), hintText.any(textY), zSTRING(text.c_str()),
+                                0.0f, ink, FALSE, TRUE);
+            textY += line;
+        }
+    }
+
 public:
     StatsPanel() : zCView(0, 0, 8192, 8192) {
         InitSprite(*this, "G2NRS_PANEL.TGA");
@@ -264,6 +585,17 @@ public:
         if (b) pages[1] = std::move(*b);
         paged = pager != nullptr;
         if (paged) {
+            for (auto& page : pages) RestoreSavedDifficulty(page);
+        }
+        odyssee = paged && ScriptInt("REAL_STRENGTH") == 81 && ScriptInt("REAL_DEXTERITY") == 82
+            && ScriptInt("REAL_TALENT_1H") == 84 && ScriptInt("REAL_TALENT_2H") == 85
+            && ScriptInt("TALENT_SCHLOESSERKNACKEN3").has_value();
+        standardTraining = odyssee && ScriptInt("ODY_CHECKSNCMODE_ENABLE") == 0
+            && ScriptInt("REAL_TALENT_BOW") == 86 && ScriptInt("REAL_TALENT_CROSSBOW") == 87;
+        if (standardTraining && oCNpc::player) {
+            for (auto& page : pages) RestoreTrainingColumns(page, *oCNpc::player);
+        }
+        if (paged) {
             activePage = rememberedPage.value_or(pager->option == 1 ? 1 : 0);
         }
         auto* nativeFont = screen->GetFont();
@@ -275,6 +607,7 @@ public:
             }
         }
         SetFont(nativeFont);
+        hintText.SetFont(nativeFont);
         hasCyrillicFont = std::ranges::any_of(pages[0], [](const Cell& cell) {
             return cell.heading && (std::count_if(cell.text.begin(), cell.text.end(),
                 [](unsigned char c) { return c >= 0xC0; }) * 2 > static_cast<int>(cell.text.size()));
@@ -357,6 +690,43 @@ public:
         Place(cursor, {p.x, p.y, p.x + size, p.y + size});
         cursor.Blit();
         zrenderer->SetAlphaBlendSource(oldSource);
+    }
+
+    void DrawHint(std::optional<POINT> position) {
+        if (!position || !oCNpc::player) {
+            ClearHover();
+            return;
+        }
+        const auto hit = std::ranges::find_if(hintRows, [&](const HintRow& row) {
+            return row.bounds.Contains(*position);
+        });
+        if (hit == hintRows.end()) {
+            ClearHover();
+            return;
+        }
+        if (&*hit != hovered) {
+            ClearHover();
+            hovered = &*hit;
+        }
+        if (!std::exchange(hintPrepared, true)) BuildHint(*hovered, *oCNpc::player);
+        if (hintBox.Width() <= 0) return;
+
+        const int gap = std::clamp(screen->psizey / 64, 10, 24);
+        const int width = hintBox.Width(), height = hintBox.Height();
+        const int x = static_cast<int>(position->x), y = static_cast<int>(position->y);
+        const int maxX = screen->psizex - width - 1, maxY = screen->psizey - height - 1;
+        const int left = std::clamp(x + gap <= maxX ? x + gap : x - width - gap, 1, maxX);
+        const int top = std::clamp(y + gap <= maxY ? y + gap : y - height - gap, 1, maxY);
+        const Box card{left, top, left + width, top + height};
+        Place(hintText, card);
+        const auto oldSource = zrenderer->GetAlphaBlendSource();
+        zrenderer->SetAlphaBlendSource(zRND_ALPHA_SOURCE_MATERIAL);
+        const auto& row = hovered->bounds;
+        DrawSolid({row.left - 5, row.top, row.left - 3, row.bottom}, BronzeInk);
+        DrawSolid(card, LineInk);
+        DrawSolid({card.left + 1, card.top + 1, card.right - 1, card.bottom - 1}, 0xFF202318);
+        zrenderer->SetAlphaBlendSource(oldSource);
+        hintText.DrawItems();
     }
 };
 
@@ -491,6 +861,7 @@ public:
             ? ScreenPoint(desktop) : std::nullopt;
         panel.UpdateHover(point);
         panel.DrawItems();
+        panel.DrawHint(point);
         if (point) {
             CURSORINFO info{};
             info.cbSize = sizeof(info);
