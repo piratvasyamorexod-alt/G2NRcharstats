@@ -1,5 +1,6 @@
 #include "mouse_win32.hpp"
 #include "status_layout.hpp"
+#include "stats_mouse_handoff.hpp"
 
 #include <array>
 #include <cstdint>
@@ -9,6 +10,9 @@
 
 namespace GOTHIC_NAMESPACE {
 namespace {
+
+int TraceMouseFlag() { return zinput ? zinput->GetDeviceEnabled(zINPUT_MOUSE) : -1; }
+
 
 using CharStats::Cell;
 using CharStats::Pane;
@@ -745,16 +749,28 @@ class StatusSession {
     StatsMouse::StatsPointer cursor;
     RECT client{};
     bool opened = false, ready = false, closing = false, listening = false, cursorActive = false;
-    bool restoreMouse = false, centerOnOpen = true, leftDown = false, rightDown = false;
+    bool centerOnOpen = true, leftDown = false, rightDown = false;
+    StatsMouse::MouseHandoff handoff;
 
     void ReleaseMouse() {
         if (!std::exchange(cursorActive, false)) return;
+        MouseTrace::Log("mouse_leave", "flag=%d saved=%d", TraceMouseFlag(), handoff.WillRestore());
         cursor.Leave();
-        if (std::exchange(restoreMouse, false) && zinput
-            && !zinput->GetDeviceEnabled(zINPUT_MOUSE)) {
+        if (handoff.End() && zinput && !zinput->GetDeviceEnabled(zINPUT_MOUSE)) {
             zinput->SetDeviceEnabled(zINPUT_MOUSE, TRUE);
             ApplyMouseAcquisition();
         }
+        MouseTrace::Sample(window, TraceMouseFlag(), nullptr, false, "after_leave");
+    }
+
+    void ReleasePhysicalMouse(const char* phase, bool disable) {
+        if (disable) zinput->SetDeviceEnabled(zINPUT_MOUSE, FALSE);
+        HRESULT result{};
+        const bool called = StatsMouse::UnacquireCurrent(reinterpret_cast<void***>(0x008D1D70), result);
+        const bool fallback = !called || FAILED(result);
+        MouseTrace::Log(phase, "called=%d hr=0x%08lX fallback=%d flag=%d",
+            called, static_cast<unsigned long>(result), fallback, TraceMouseFlag());
+        if (fallback) ApplyMouseAcquisition();
     }
 
     std::optional<POINT> ScreenPoint(std::optional<POINT> point) const {
@@ -771,6 +787,7 @@ class StatusSession {
     void BeginClose() {
         if (closing) return;
         closing = true;
+        MouseTrace::Log("close_requested", "flag=%d", TraceMouseFlag());
         input.Discard();
     }
 
@@ -819,15 +836,15 @@ public:
         if (!cursorActive) {
             if (!listening) listening = input.Start(window);
             // Even if the Windows message hooks are unavailable, poll button edges.
-            restoreMouse = zinput->GetDeviceEnabled(zINPUT_MOUSE) != 0;
-            if (restoreMouse) {
-                zinput->SetDeviceEnabled(zINPUT_MOUSE, FALSE);
-                ApplyMouseAcquisition();
-            }
+            MouseTrace::Sample(window, TraceMouseFlag(), nullptr, false, "before_enter");
+            const bool enabled = zinput->GetDeviceEnabled(zINPUT_MOUSE) != 0;
+            handoff.Begin(enabled);
+            ReleasePhysicalMouse("stats_entry_unacquire", enabled);
             cursor.Enter(window, client, std::exchange(centerOnOpen, false));
             leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
             rightDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
             cursorActive = true;
+            MouseTrace::Log("mouse_enter", "flag=%d saved=%d hooks=%d", TraceMouseFlag(), handoff.WillRestore(), listening);
         }
         if (menu->m_exitState != zCMenu::NONE) return;
         const auto events = input.Take();
@@ -846,6 +863,15 @@ public:
         }
     }
 
+    void AfterFrame(zCMenu* menu) {
+        if (!cursorActive || closing || menu != &primary || zCMenu::GetActive() != menu
+            || menu->m_exitState != zCMenu::NONE || !zinput || !StatsMouse::HasFocus(window)) return;
+        // Native polling inside HandleFrame can close the inventory session
+        // underneath us and restore the engine's mouse after BeforeFrame.
+        if (handoff.TakeReturnedMouse(zinput->GetDeviceEnabled(zINPUT_MOUSE) != 0))
+            ReleasePhysicalMouse("stats_return_unacquire", true);
+    }
+
     bool ReplaceDraw(zCView* native) {
         if (native != primary.m_pWindow) return false;
         // ScreenDone can change the active menu while the old window still draws.
@@ -862,13 +888,16 @@ public:
         panel.UpdateHover(point);
         panel.DrawItems();
         panel.DrawHint(point);
+        bool software = false;
         if (point) {
             CURSORINFO info{};
             info.cbSize = sizeof(info);
             if (!GetCursorInfo(&info) || !(info.flags & CURSOR_SHOWING) || !info.hCursor) {
                 panel.DrawFallbackCursor(*point);
+                software = true;
             }
         }
+        MouseTrace::Sample(window, TraceMouseFlag(), point ? &*point : nullptr, software);
         return true;
     }
 };
@@ -884,9 +913,11 @@ void __fastcall ShowStatus(oCStatusScreen* self, void* edx) {
         ShowHook(self, edx);
         return;
     }
+    MouseTrace::Log("session_open", "flag=%d", TraceMouseFlag());
     StatusSession session(*self->m_pStatusMenu);
     current = &session;
     ShowHook(self, edx);
+    MouseTrace::Log("native_show_return", "flag=%d", TraceMouseFlag());
     current = nullptr;
 }
 
@@ -895,8 +926,10 @@ auto FrameHook = Union::CreateHook(
     SIGNATURE_OF(&zCMenu::HandleFrame), &MenuFrame, Union::HookType::Hook_Detours);
 
 void __fastcall MenuFrame(zCMenu* self, void* edx, int render) {
-    if (current) current->BeforeFrame(self);
+    auto* session = current;
+    if (session) session->BeforeFrame(self);
     FrameHook(self, edx, render);
+    if (session && current == session) session->AfterFrame(self);
 }
 
 int __fastcall StatusKey(oCMenu_Status*, void*, int);
