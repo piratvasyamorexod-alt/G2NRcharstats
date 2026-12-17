@@ -23,6 +23,12 @@ inline std::pair<int, int> PanelSize(int screenWidth, int screenHeight, int font
     return {width, height};
 }
 
+inline std::pair<int, int> PanelVertical(int screenHeight, int preferredHeight, bool besideDialogue) {
+    if (!besideDialogue) return {(screenHeight - preferredHeight) / 2, preferredHeight};
+    const int margin = PanelMargin(screenHeight) / 2;
+    return {margin, (std::min)(preferredHeight, screenHeight / 2 - 2 * margin)};
+}
+
 struct Cell {
     int x, y;
     std::string id, text;

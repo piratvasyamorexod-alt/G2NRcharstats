@@ -1,4 +1,5 @@
 #include "../src/stats_mouse_handoff.hpp"
+#include "../src/status_layout.hpp"
 
 static void* released;
 static unsigned releaseCalls;
@@ -39,5 +40,10 @@ int main() {
     // Alt+Tab/new session: a previous return must not suppress the next one.
     handoff.Begin(false);
     if (!handoff.TakeReturnedMouse(true) || !handoff.End()) return 6;
+    for (const int viewport : {480, 720, 1080}) {
+        const auto normal = CharStats::PanelVertical(viewport, viewport * 7 / 10, false);
+        const auto beside = CharStats::PanelVertical(viewport, viewport * 7 / 10, true);
+        if (normal.first <= beside.first || beside.second <= 0 || beside.first + beside.second >= viewport / 2) return 7;
+    }
     return 0;
 }

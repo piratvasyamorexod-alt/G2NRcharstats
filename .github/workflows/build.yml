@@ -23,7 +23,7 @@ jobs:
           Copy-Item MOUSE-TEST.md release/
       - uses: actions/upload-artifact@v4
         with:
-          name: G2NRcharstats-mouse-unacquire
+          name: G2NRcharstats-dialogue-layout
           path: |
             release/G2NRcharstats.vdf
             release/MOUSE-TEST.md

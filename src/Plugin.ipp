@@ -625,12 +625,13 @@ public:
         return true;
     }
 
-    bool Update() {
+    bool Update(bool besideDialogue) {
         if (!initialized || !screen || screen->psizex < 320 || screen->psizey < 240) return false;
         const auto [width, height] = CharStats::PanelSize(screen->psizex, screen->psizey,
                                                         GetFont()->GetFontY(), maxLines);
-        const Box next{(screen->psizex - width) / 2, (screen->psizey - height) / 2,
-                       (screen->psizex + width) / 2, (screen->psizey + height) / 2};
+        const auto [top, panelHeight] = CharStats::PanelVertical(screen->psizey, height, besideDialogue);
+        const Box next{(screen->psizex - width) / 2, top,
+                       (screen->psizex + width) / 2, top + panelHeight};
         if (next != bounds) {
             bounds = next;
             Place(*this, bounds);
@@ -696,7 +697,7 @@ public:
         zrenderer->SetAlphaBlendSource(oldSource);
     }
 
-    void DrawHint(std::optional<POINT> position) {
+    void DrawHint(std::optional<POINT> position, bool besideDialogue) {
         if (!position || !oCNpc::player) {
             ClearHover();
             return;
@@ -718,7 +719,9 @@ public:
         const int gap = std::clamp(screen->psizey / 64, 10, 24);
         const int width = hintBox.Width(), height = hintBox.Height();
         const int x = static_cast<int>(position->x), y = static_cast<int>(position->y);
-        const int maxX = screen->psizex - width - 1, maxY = screen->psizey - height - 1;
+        const int maxX = screen->psizex - width - 1;
+        const int maxY = (besideDialogue ? bounds.bottom : screen->psizey) - height - 1;
+        if (maxX < 1 || maxY < 1) return;
         const int left = std::clamp(x + gap <= maxX ? x + gap : x - width - gap, 1, maxX);
         const int top = std::clamp(y + gap <= maxY ? y + gap : y - height - gap, 1, maxY);
         const Box card{left, top, left + width, top + height};
@@ -881,13 +884,18 @@ public:
             opened = true;
             ready = panel.Open(primary, odysseePage);
         }
-        if (!ready || !panel.Update()) return false;
+        const auto& dialogue = oCInformationManager::GetInformationManager();
+        const bool besideDialogue = player && dialogue.Player == player && dialogue.Npc && dialogue.Npc != player
+            && !dialogue.IsDone && dialogue.DlgChoice && dialogue.DlgChoice != dialogue.DlgStatus
+            && (dialogue.Mode == oCInformationManager::INFO_MGR_MODE_INFO
+                || dialogue.Mode == oCInformationManager::INFO_MGR_MODE_CHOICE);
+        if (!ready || !panel.Update(besideDialogue)) return false;
         POINT desktop{};
         const auto point = cursorActive && StatsMouse::HasFocus(window) && GetCursorPos(&desktop)
             ? ScreenPoint(desktop) : std::nullopt;
         panel.UpdateHover(point);
         panel.DrawItems();
-        panel.DrawHint(point);
+        panel.DrawHint(point, besideDialogue);
         bool software = false;
         if (point) {
             CURSORINFO info{};
@@ -916,7 +924,11 @@ void __fastcall ShowStatus(oCStatusScreen* self, void* edx) {
     MouseTrace::Log("session_open", "flag=%d", TraceMouseFlag());
     StatusSession session(*self->m_pStatusMenu);
     current = &session;
+    // The dialogue plugin recognizes this exact active menu as a foreground window.
+    const HWND window = StatsMouse::WindowRoot(hWndApp);
+    const bool advertised = window && SetPropW(window, L"G2NR.CharStats.Active", self->m_pStatusMenu);
     ShowHook(self, edx);
+    if (advertised) RemovePropW(window, L"G2NR.CharStats.Active");
     MouseTrace::Log("native_show_return", "flag=%d", TraceMouseFlag());
     current = nullptr;
 }
