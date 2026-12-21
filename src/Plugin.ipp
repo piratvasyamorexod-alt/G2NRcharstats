@@ -357,6 +357,9 @@ class StatsPanel : public zCView {
     std::array<std::vector<Cell>, 2> pages;
     int activePage = 0, maxLines = 0;
     bool paged = false, initialized = false;
+    bool extendedNativeStatus = false;
+    std::optional<std::pair<int, int>> nativeXp;
+    Box xpTrack{};
     Box bounds;
     std::array<Box, 2> bodies{};
     std::array<int, 2> first{};
@@ -471,6 +474,7 @@ class StatsPanel : public zCView {
         thumbs = {};
         tabs = {};
         sectionRules.clear();
+        xpTrack = {};
         scrollLimit = {};
         const auto panes = CharStats::MakePanes(pages[activePage]);
         const int margin = CharStats::PanelMargin(screen->psizey);
@@ -503,6 +507,11 @@ class StatsPanel : public zCView {
                      (std::min)(right, closeButton.left) - left - gutter, BronzeInk);
             }
             bodies[i] = {left, headerY + gutter, right, bounds.bottom - margin};
+            if (i == 0 && nativeXp && bodies[i].Height() >= 3 * line) {
+                const int barHeight = (std::max)(3, line / 5);
+                xpTrack = {left, bodies[i].bottom - barHeight, right, bodies[i].bottom};
+                bodies[i].bottom = xpTrack.top - gutter;
+            }
             PaintPane(pane, i, bodies[i], line, gutter);
         }
     }
@@ -585,6 +594,15 @@ public:
         auto a = Capture(menu, pager, 0);
         auto b = pager ? Capture(menu, pager, 1) : std::nullopt;
         if (!a || a->empty() || (pager && (!b || b->empty()))) return false;
+        if (!pager) {
+            std::vector<std::string> ids;
+            for (int i = 0; i < menu.m_listItems.GetNumInList(); ++i) {
+                auto* item = menu.m_listItems[i];
+                if (item) ids.emplace_back(item->GetName().ToChar());
+            }
+            extendedNativeStatus = CharStats::HasExtendedStatus(ids);
+        }
+        if (extendedNativeStatus) CharStats::JoinSupplementalProtection(*a);
         pages[0] = std::move(*a);
         if (b) pages[1] = std::move(*b);
         paged = pager != nullptr;
@@ -623,6 +641,31 @@ public:
         }
         initialized = true;
         return true;
+    }
+
+    void RefreshExtended(oCMenu_Status& menu) {
+        if (!extendedNativeStatus) return;
+        // The script fills the menu after construction; copy what it displays,
+        // never call its hook again or infer values from another mod's counters.
+        if (auto latest = Capture(menu, nullptr, 0); latest && !latest->empty()) {
+            CharStats::JoinSupplementalProtection(*latest);
+            if (*latest != pages[0]) {
+                ClearHover();
+                hintRows.clear();
+                pages[0] = std::move(*latest);
+                maxLines = 0;
+                for (const auto& pane : CharStats::MakePanes(pages[0])) {
+                    maxLines = (std::max)(maxLines, static_cast<int>(pane.rows.size()));
+                }
+                dirty = true;
+            }
+        }
+        std::optional<std::pair<int, int>> nextXp;
+        const auto progress = ScriptInt("STATUSSCREEN_EXPBAR_EXP");
+        const auto maximum = ScriptInt("STATUSSCREEN_EXPBAR_NEXT");
+        if (progress && maximum && *maximum > 0) nextXp.emplace(*progress, *maximum);
+        if (nativeXp.has_value() != nextXp.has_value()) dirty = true;
+        nativeXp = nextXp;
     }
 
     bool Update(bool besideDialogue) {
@@ -675,6 +718,12 @@ public:
         if (divider) DrawSolid({divider, headerY + 8, divider + 1, bodies[0].bottom}, LineInk);
         DrawSolid({bodies[0].left, headerY, (std::max)(bodies[0].right, bodies[1].right), headerY + 1}, LineInk);
         for (const auto& rule : sectionRules) DrawSolid(rule, LineInk);
+        if (nativeXp && xpTrack.Width() > 0 && xpTrack.Height() > 0) {
+            DrawSolid(xpTrack, LineInk);
+            Box fill = xpTrack;
+            fill.right = fill.left + CharStats::ProgressPixels(nativeXp->first, nativeXp->second, fill.Width());
+            DrawSolid(fill, BronzeInk);
+        }
         if (paged) {
             const auto& tab = tabs[activePage];
             DrawSolid({tab.left, tab.bottom - 1, tab.right, tab.bottom + 2}, BronzeInk);
@@ -889,7 +938,9 @@ public:
             && !dialogue.IsDone && dialogue.DlgChoice && dialogue.DlgChoice != dialogue.DlgStatus
             && (dialogue.Mode == oCInformationManager::INFO_MGR_MODE_INFO
                 || dialogue.Mode == oCInformationManager::INFO_MGR_MODE_CHOICE);
-        if (!ready || !panel.Update(besideDialogue)) return false;
+        if (!ready) return false;
+        panel.RefreshExtended(primary);
+        if (!panel.Update(besideDialogue)) return false;
         POINT desktop{};
         const auto point = cursorActive && StatsMouse::HasFocus(window) && GetCursorPos(&desktop)
             ? ScreenPoint(desktop) : std::nullopt;

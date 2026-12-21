@@ -37,6 +37,33 @@ struct Cell {
     bool operator==(const Cell&) const = default;
 };
 
+// This identifies the extended native status layout by capabilities, not the mod filename.
+inline bool HasExtendedStatus(const std::vector<std::string>& ids) {
+    constexpr std::array required{"MENU_ITEM_LEVEL_BADGE", "MENU_ITEM_PLAYERGUILD",
+        "MENU_ITEM_MANAREGEN_SKILL", "MENU_ITEM_MAGIC_BONUS_DAMAGE_WATER_SKILL"};
+    return std::all_of(required.begin(), required.end(), [&](const char* id) {
+        return std::find(ids.begin(), ids.end(), id) != ids.end();
+    });
+}
+
+inline int ProgressPixels(int progress, int maximum, int width) {
+    if (maximum <= 0 || width <= 0) return 0;
+    return static_cast<int>(static_cast<long long>(std::clamp(progress, 0, maximum)) * width / maximum);
+}
+
+// These are fragments of a single native value, not separate stat columns.
+inline void JoinSupplementalProtection(std::vector<Cell>& cells) {
+    for (const std::string base : {"MENU_ITEM_ARMOR_3_BASE", "MENU_ITEM_ARMOR_4_BASE"}) {
+        auto first = std::find_if(cells.begin(), cells.end(), [&](const Cell& c) { return c.id == base; });
+        auto last = std::find_if(cells.begin(), cells.end(), [&](const Cell& c) { return c.id == base + "_EXTRA"; });
+        if (first == cells.end() || last == cells.end() || first == last) continue;
+        first->text += " / " + last->text;
+        cells.erase(std::remove_if(cells.begin(), cells.end(), [&](const Cell& c) {
+            return c.id == base + "_SLASH" || c.id == base + "_EXTRA";
+        }), cells.end());
+    }
+}
+
 using Row = std::vector<const Cell*>;
 
 struct Pane {
