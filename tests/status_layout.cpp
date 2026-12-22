@@ -94,7 +94,7 @@ int main() {
             "MENU_ITEM_MAGIC_BONUS_DAMAGE_WATER_TITLE"})) return 3;
     const auto mana = FindRow(skills, "MENU_ITEM_MANAREGEN_TITLE");
     if (!mana || mana->size() != 2 || (*mana)[1]->text != "5% | 5 m/2 sec.") return 4;
-    if (!Fits(1372, 805, 25, 18) || !Fits(1920, 1080, 31, 18)) return 5;
+    if (!Fits(1090, 662, 25, 18) || !Fits(1372, 805, 25, 18) || !Fits(1920, 1080, 31, 18)) return 5;
 
     // Other Gothic mods never filter these IDs or replace native wording/groups.
     const auto generic = CharStats::MakePanes(cells);
@@ -210,7 +210,12 @@ int main() {
         if (attrs.label < 137 || attrs.base != 65 || attrs.total != 72
             || fight.label < 164 || fight.rank != 90 || fight.base != 65 || fight.total != 72
             || xpMeasure(caption) + xpMeasure(value) + gutter > left
-            || !value.ends_with("(67%)")) return 13;
+            || !value.ends_with("(67%)")) {
+            std::cerr << "Tiny status window: " << w << 'x' << h << " panes " << left << '/' << right
+                      << " attrs width " << attrs.label << " fighting rank width " << fight.rank
+                      << " XP " << caption << " | " << value << '\n';
+            return 13;
+        }
     }
     const auto narrow = CharStats::FitStatColumns(168, 6, 90, 43, 46, 70);
     if (narrow.rank != 0 || narrow.base != 43 || narrow.total != 46) return 14;

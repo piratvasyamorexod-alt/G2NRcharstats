@@ -23,9 +23,9 @@ inline std::pair<int, int> PanelSize(int screenWidth, int screenHeight, int font
     const int aspectWidth = screenHeight * 98 / 100;
     // Large classic fonts need a genuinely wider area for the two numeric
     // columns. Keep the existing width whenever the height-based size fits.
-    const int minimumStatWidth = extended ? (std::max)(12, fontHeight) * 32 : 0;
+    const int minimumStatWidth = extended ? (std::max)(12, fontHeight) * 33 : 0;
     const int width = (std::min)(screenWidth * 92 / 100, (std::max)(aspectWidth, minimumStatWidth));
-    const int height = (std::min)(screenHeight * (extended ? 86 : 70) / 100,
+    const int height = (std::min)(screenHeight * (extended ? 92 : 70) / 100,
                                  3 * margin + 2 + (rows + 1) * line);
     return {width, height};
 }
