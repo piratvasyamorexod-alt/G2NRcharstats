@@ -1,5 +1,6 @@
 #include "mouse_win32.hpp"
 #include "status_layout.hpp"
+#include "archolos_training.hpp"
 #include "stats_mouse_handoff.hpp"
 
 #include <array>
@@ -21,6 +22,7 @@ constexpr unsigned long TextInk = 0xFFF0DFBB;
 constexpr unsigned long ValueInk = 0xFFFFEAC4;
 constexpr unsigned long BronzeInk = 0xFFDDB67D;
 constexpr unsigned long LineInk = 0xFF655740;
+constexpr unsigned long XpTrackInk = 0xFF423626;
 constexpr unsigned short StatusLogicalKey = 0x14; // Used by the native status menu.
 
 struct Box {
@@ -98,14 +100,21 @@ zCOLOR Ink(unsigned long value) {
     return color;
 }
 
-enum class HintStat { Training, Armor, Diving, Experience, MagicKnowledge, Lockpicking };
+enum class HintStat { Training, ArcholosTraining, Armor, Diving, Experience, MagicKnowledge, Lockpicking };
 
 struct Hint {
     HintStat stat;
     int counter = 0;
 };
 
-std::optional<Hint> StatForHint(std::string_view id, bool odyssee, bool standardTraining) {
+std::optional<Hint> StatForHint(std::string_view id, bool odyssee, bool standardTraining, bool extended) {
+    if (extended) {
+        const auto stat = std::ranges::find(CharStats::ArcholosTrainingStats, id,
+                                           &CharStats::ArcholosTrainingStat::title);
+        if (stat != CharStats::ArcholosTrainingStats.end()) {
+            return Hint{HintStat::ArcholosTraining, stat->counter};
+        }
+    }
     if (standardTraining) {
         if (id == "MENU_ITEM_ATTRIBUTE_1_TITLE") return Hint{HintStat::Training, 81};
         if (id == "MENU_ITEM_ATTRIBUTE_2_TITLE") return Hint{HintStat::Training, 82};
@@ -131,6 +140,19 @@ std::optional<int> ScriptInt(const char* name) {
     int value = 0;
     symbol->GetValue(value, 0);
     return value;
+}
+
+bool VerifiedArcholosTrainingRoutine(const char* name, int length, std::uint32_t expected) {
+    auto* function = parser ? parser->GetSymbol(zSTRING(name)) : nullptr;
+    if (!function || function->type != zPAR_TYPE_FUNC || !function->HasFlag(zPAR_FLAG_CONST)
+        || function->ele != 3) return false;
+    int start = -1;
+    function->GetStackPos(start, 0);
+    if (start < 0 || !parser->stack.stack || start > parser->stack.stacksize
+        || length > parser->stack.stacksize - start) return false;
+    return CharStats::TrainingRoutineFingerprint(
+        {parser->stack.stack + start, static_cast<std::size_t>(length)},
+        static_cast<std::uint32_t>(start)) == expected;
 }
 
 bool VerifiedOdysseeDifficulty() {
@@ -278,7 +300,8 @@ std::optional<std::string> NextOdysseeTalent(oCNpc& hero, bool strength, bool ru
     return std::nullopt;
 }
 
-std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian) {
+std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian,
+                                   bool archolosAttributePrice, bool archolosWeaponPrice) {
     std::vector<std::string> lines;
     const auto label = [russian](const wchar_t* ru, const char* en) { return MenuText(russian, ru, en); };
     const auto add = [&](const wchar_t* ru, const char* en, auto value, std::string suffix = {}) {
@@ -286,6 +309,39 @@ std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian) {
     };
 
     switch (hint.stat) {
+    case HintStat::ArcholosTraining: {
+        constexpr int first = CharStats::ArcholosTrainingStats.front().counter;
+        const int index = hint.counter - first;
+        constexpr std::array attributes{NPC_ATR_STRENGTH, NPC_ATR_DEXTERITY, NPC_ATR_MANAMAX};
+        constexpr std::array weapons{NPC_HITCHANCE_1H, NPC_HITCHANCE_2H,
+                                     NPC_HITCHANCE_BOW, NPC_HITCHANCE_CROSSBOW};
+        if (index < 0 || static_cast<std::size_t>(index) >= CharStats::ArcholosTrainingStats.size()) break;
+        const auto& stat = CharStats::ArcholosTrainingStats[index];
+        if (ScriptInt(stat.scriptCounter) != stat.counter) break;
+        const int base = hero.aiscriptvars[stat.counter];
+        if (base < 0) break;
+        const bool weapon = static_cast<std::size_t>(index) >= attributes.size();
+        const int current = weapon ? hero.GetHitChance(weapons[index - static_cast<int>(attributes.size())])
+                                   : hero.GetAttribute(attributes[index]);
+        const char* unit = weapon ? "%" : "";
+        add(L"База для обучения:", "Training base:", base, unit);
+        add(L"С бонусами:", "Current with bonuses:", current, unit);
+        const auto hardcoreTeaching = weapon ? ScriptInt("HARDCORE_TEACHING") : std::optional<int>(0);
+        if (!(weapon ? archolosWeaponPrice : archolosAttributePrice)
+            || !hardcoreTeaching || (*hardcoreTeaching != 0 && *hardcoreTeaching != 1)) break;
+        const auto price = CharStats::ArcholosTrainingPrice(base, weapon, *hardcoreTeaching == 1);
+        lines.push_back(label(L"Цена: +1", "Cost: +1") + unit + " = " + std::to_string(price.onePoint)
+            + ", +5" + unit + " = " + std::to_string(price.fivePoints) + label(L" ОО", " LP"));
+        if (price.nextThreshold) {
+            const auto threshold = label(L" (при базе ", " (at base ")
+                + std::to_string(*price.nextThreshold) + unit + ")";
+            add(L"До подорожания:", "Until price increases:", *price.nextThreshold - base,
+                (weapon ? label(L" п.п.", " pp") : std::string{}) + threshold);
+        } else {
+            lines.push_back(label(L"Дальше цена не растёт", "No further price increases"));
+        }
+        break;
+    }
     case HintStat::Training: {
         const int learned = hero.aiscriptvars[hint.counter];
         constexpr std::array thresholds{30, 60, 90, 120};
@@ -358,6 +414,7 @@ class StatsPanel : public zCView {
     int activePage = 0, maxLines = 0;
     bool paged = false, initialized = false;
     bool extendedNativeStatus = false;
+    bool archolosAttributePrice = false, archolosWeaponPrice = false;
     CharStats::ExtendedHeadings extendedHeadings;
     std::optional<std::pair<int, int>> nativeXp;
     Box xpTrack{};
@@ -456,18 +513,23 @@ class StatsPanel : public zCView {
             }
             int valueX = box.right;
             for (std::size_t j = 0; j + 1 < row.size(); ++j) {
-                Text(valueX, y, row[row.size() - 1 - j]->text, valueWidths[j], ValueInk, true);
+                const auto* value = row[row.size() - 1 - j];
+                const auto color = extendedNativeStatus && value->id.ends_with("_BASE") ? BronzeInk : ValueInk;
+                Text(valueX, y, value->text, valueWidths[j], color, true);
                 valueX -= valueWidths[j] + gutter;
             }
             const auto* label = row.front();
             const int labelWidth = Text(box.left, y, label->text, valueX - box.left,
                                         label->heading ? BronzeInk : TextInk);
             if (index == 0 && nativeXp && label->id == "MENU_ITEM_LEVEL_NEXT_TITLE") {
-                xpTrack = {box.left, y + labelHeight + 1, box.right, (std::min)(y + line, box.bottom) - 1};
+                const auto width = (std::min)(Width(row.back()->text), box.Width() / 2);
+                xpTrack = {box.right - width, y + labelHeight + 1, box.right,
+                           (std::min)(y + line, box.bottom) - 1};
             }
             if (labelWidth <= 0) continue;
-            if (const auto hint = StatForHint(label->id, odyssee, standardTraining)) {
-                hintRows.push_back({{box.left, y, box.left + labelWidth, (std::min)(box.bottom, y + labelHeight)},
+            if (const auto hint = StatForHint(label->id, odyssee, standardTraining, extendedNativeStatus)) {
+                const int right = hint->stat == HintStat::ArcholosTraining ? box.right : box.left + labelWidth;
+                hintRows.push_back({{box.left, y, right, (std::min)(box.bottom, y + labelHeight)},
                                     *hint, label});
             }
         }
@@ -547,7 +609,8 @@ class StatsPanel : public zCView {
     }
 
     void BuildHint(const HintRow& row, oCNpc& hero) {
-        const auto details = HintLines(row.hint, hero, hasCyrillicFont);
+        const auto details = HintLines(row.hint, hero, hasCyrillicFont,
+                                       archolosAttributePrice, archolosWeaponPrice);
         if (details.empty() || !solid.backTex) return;
         const int padding = (std::max)(8, CharStats::PanelMargin(screen->psizey) / 2);
         const int line = CharStats::LineHeight(GetFont()->GetFontY());
@@ -638,6 +701,8 @@ public:
                 [](unsigned char c) { return c >= 0xC0; }) * 2 > static_cast<int>(cell.text.size()));
         });
         if (extendedNativeStatus) {
+            archolosAttributePrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTATTRIBUTE", 1827, 0x2e28305c);
+            archolosWeaponPrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTTALENT", 8633, 0x0af1182c);
             const auto title = std::ranges::find(pages[0], "MENU_ITEM_STATUS_HEADING", &Cell::id);
             const bool polish = title != pages[0].end() && title->text.starts_with("POSTA");
             extendedHeadings.guild.text = MenuText(hasCyrillicFont, L"Гильдия", polish ? "Gildia" : "Guild");
@@ -731,7 +796,7 @@ public:
         DrawSolid({bodies[0].left, headerY, (std::max)(bodies[0].right, bodies[1].right), headerY + 1}, LineInk);
         for (const auto& rule : sectionRules) DrawSolid(rule, LineInk);
         if (nativeXp && xpTrack.Width() > 0 && xpTrack.Height() > 0) {
-            DrawSolid(xpTrack, LineInk);
+            DrawSolid(xpTrack, XpTrackInk);
             Box fill = xpTrack;
             fill.right = fill.left + CharStats::ProgressPixels(nativeXp->first, nativeXp->second, fill.Width());
             DrawSolid(fill, BronzeInk);

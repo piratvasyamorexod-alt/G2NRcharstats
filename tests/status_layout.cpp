@@ -1,4 +1,5 @@
 #include "../src/status_layout.hpp"
+#include "../src/archolos_training.hpp"
 
 #include <iostream>
 
@@ -78,8 +79,8 @@ int main() {
     const CharStats::ExtendedHeadings labels;
     const auto [character, skills] = CharStats::MakePanes(cells, &labels);
     if (!MatchesOrder(character, {"G2NRS_GUILD_TITLE", "MENU_ITEM_LEVEL_TITLE",
-            "MENU_ITEM_CHAPTER_TITLE", "MENU_ITEM_EXP_TITLE", "MENU_ITEM_LEVEL_NEXT_TITLE",
-            "MENU_ITEM_LEARN_TITLE", "MENU_ITEM_ATTRIBUTE_HEADING", "MENU_ITEM_ATTRIBUTE_1_TITLE"})) return 1;
+            "MENU_ITEM_CHAPTER_TITLE", "MENU_ITEM_LEARN_TITLE", "MENU_ITEM_EXP_TITLE",
+            "MENU_ITEM_LEVEL_NEXT_TITLE", "MENU_ITEM_ATTRIBUTE_HEADING", "MENU_ITEM_ATTRIBUTE_1_TITLE"})) return 1;
     const auto progress = FindRow(character, "MENU_ITEM_LEVEL_NEXT_TITLE");
     const auto guild = FindRow(character, "G2NRS_GUILD_TITLE");
     if (!progress || progress->size() != 2 || (*progress)[1]->text != "0 / 500 (0%)"
@@ -118,5 +119,40 @@ int main() {
         "BAR_EXPSTATUS_BACKUP.TGA", "oCStatusScreen"}) {
         if (CharStats::IsExtendedExperienceTexture(name)) return 9;
     }
-    std::cout << "Extended status: native groups, one XP row and stock fallback verified\n";
+
+    struct PriceCase {
+        int base;
+        bool weapon, hardcore;
+        int price;
+        std::optional<int> next;
+    };
+    const std::array prices{
+        PriceCase{10, false, false, 1, 40}, PriceCase{39, false, false, 1, 40},
+        PriceCase{40, false, true, 2, 80}, PriceCase{80, false, false, 3, 120},
+        PriceCase{120, false, false, 4, 160}, PriceCase{160, false, false, 5, std::nullopt},
+        PriceCase{20, true, false, 1, 30}, PriceCase{30, true, false, 2, 60},
+        PriceCase{60, true, false, 3, 90}, PriceCase{90, true, false, 4, 120},
+        PriceCase{19, true, true, 1, 20}, PriceCase{20, true, true, 2, 50},
+        PriceCase{50, true, true, 3, 80}, PriceCase{80, true, true, 4, 120},
+        PriceCase{120, true, true, 5, std::nullopt},
+    };
+    for (const auto& test : prices) {
+        const auto actual = CharStats::ArcholosTrainingPrice(test.base, test.weapon, test.hardcore);
+        if (actual.onePoint != test.price || actual.nextThreshold != test.next) return 10;
+    }
+    if (CharStats::ArcholosTrainingPrice(39, false, false).fivePoints != 9
+        || CharStats::ArcholosTrainingPrice(78, false, true).fivePoints != 13
+        || CharStats::ArcholosTrainingPrice(28, true, false).fivePoints != 8
+        || CharStats::ArcholosTrainingPrice(49, true, true).fivePoints != 14
+        || CharStats::ArcholosTrainingPrice(119, true, true).fivePoints != 24) return 10;
+
+    constexpr std::array<unsigned char, 6> initial{75, 0x05, 0x01, 0, 0, 60};
+    constexpr std::array<unsigned char, 6> relocated{75, 0x05, 0x02, 0, 0, 60};
+    constexpr std::array<unsigned char, 6> changed{75, 0x00, 0x01, 0, 0, 60};
+    const auto fingerprint = CharStats::TrainingRoutineFingerprint(initial, 0x100);
+    if (!fingerprint || fingerprint != CharStats::TrainingRoutineFingerprint(relocated, 0x200)
+        || fingerprint == CharStats::TrainingRoutineFingerprint(changed, 0x100)
+        || CharStats::TrainingRoutineFingerprint(initial, 0x200)
+        || CharStats::TrainingRoutineFingerprint(std::span(initial).first(3), 0x100)) return 11;
+    std::cout << "Extended status: native groups, XP layout, training prices and stock fallback verified\n";
 }

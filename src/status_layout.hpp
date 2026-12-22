@@ -175,10 +175,19 @@ inline std::array<Pane, 2> MakePanes(const std::vector<Cell>& cells,
     if (extended) {
         auto& character = panes[0].rows;
         if (guildValue) character.insert(character.begin(), {&extended->guild, guildValue});
-        if (progressLabel && progressValue) {
-            const auto exp = std::find_if(character.begin(), character.end(), [](const Row& row) {
-                return row.front()->id == "MENU_ITEM_EXP_TITLE";
+        // Keep learning points outside the two adjacent experience rows.
+        const auto find = [&](std::string_view id) {
+            return std::find_if(character.begin(), character.end(), [&](const Row& row) {
+                return row.front()->id == id;
             });
+        };
+        auto exp = find("MENU_ITEM_EXP_TITLE");
+        const auto learning = find("MENU_ITEM_LEARN_TITLE");
+        if (learning != character.end() && exp < learning) {
+            std::rotate(exp, learning, learning + 1);
+            exp = find("MENU_ITEM_EXP_TITLE");
+        }
+        if (progressLabel && progressValue) {
             character.insert(exp == character.end() ? exp : exp + 1, {progressLabel, progressValue});
         }
 
