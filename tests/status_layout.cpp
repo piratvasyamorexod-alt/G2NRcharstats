@@ -154,5 +154,68 @@ int main() {
         || fingerprint == CharStats::TrainingRoutineFingerprint(changed, 0x100)
         || CharStats::TrainingRoutineFingerprint(initial, 0x200)
         || CharStats::TrainingRoutineFingerprint(std::span(initial).first(3), 0x100)) return 11;
-    std::cout << "Extended status: native groups, XP layout, training prices and stock fallback verified\n";
+    // Screenshot proof: 13 is total Strength, 10 is the missing/contracted
+    // training Base, and 8/10 mana must not be interpreted as Base/Total.
+    std::vector<Cell> snapshot{
+        {600, 900, "MENU_ITEM_ATTRIBUTE_1_TITLE", "Strength", false, false},
+        {2600, 900, "MENU_ITEM_ATTRIBUTE_1", "13", false, false},
+        {600, 1000, "MENU_ITEM_ATTRIBUTE_2_TITLE", "Dexterity", false, false},
+        {2600, 1000, "MENU_ITEM_ATTRIBUTE_2", "10", false, false},
+        {600, 1100, "MENU_ITEM_ATTRIBUTE_3_TITLE", "Mana", false, false},
+        {2600, 1100, "MENU_ITEM_ATTRIBUTE_3", "8/10", false, false},
+        {3900, 900, "MENU_ITEM_TALENT_1_TITLE", "One-handed", false, false},
+        {5800, 900, "MENU_ITEM_TALENT_1_SKILL", "Novice", false, false},
+        {7300, 900, "MENU_FIGHT_1H", "10%", false, false},
+    };
+    for (std::size_t i = 0; i < 4; ++i) {
+        const auto& stat = CharStats::NativeStatRows[i];
+        CharStats::SetNativeBaseCell(snapshot, stat, i == 3 ? "10%" : "10");
+        CharStats::SetNativeBaseCell(snapshot, stat, i == 3 ? "10%" : "10");
+    }
+    const auto pairPanes = CharStats::MakePanes(snapshot, &labels);
+    const auto row = FindRow(pairPanes[0], "MENU_ITEM_ATTRIBUTE_1_TITLE");
+    const auto dex = FindRow(pairPanes[0], "MENU_ITEM_ATTRIBUTE_2_TITLE");
+    const auto manaPair = FindRow(pairPanes[0], "MENU_ITEM_ATTRIBUTE_3_TITLE");
+    const auto blade = FindRow(pairPanes[1], "MENU_ITEM_TALENT_1_TITLE");
+    const auto hasValue = [](const Row* row, std::string_view id, std::string_view expected) {
+        const auto* c = row ? CharStats::RowCell(*row, id) : nullptr;
+        return c && c->text == expected;
+    };
+    if (!row || row->size() != 3 || !hasValue(row, "MENU_ITEM_ATTRIBUTE_1_BASE", "10")
+        || !hasValue(row, "MENU_ITEM_ATTRIBUTE_1", "13")
+        || !hasValue(dex, "MENU_ITEM_ATTRIBUTE_2_BASE", "10")
+        || !hasValue(manaPair, "MENU_ITEM_ATTRIBUTE_3_BASE", "10")
+        || !hasValue(manaPair, "MENU_ITEM_ATTRIBUTE_3", "8/10")
+        || !hasValue(blade, "MENU_ITEM_TALENT_1_BASE", "10%")
+        || !hasValue(blade, "MENU_ITEM_TALENT_1_SKILL", "Novice")
+        || !hasValue(blade, "MENU_FIGHT_1H", "10%")
+        || CharStats::NativeStatRows[6].total != "MENU_FIGHT_CBOW") return 12;
+
+    // Measured-column fixture: wide glyph budgets for Cyrillic headings,
+    // a mana fraction, and a long fresh XP progress string.
+    constexpr auto xpMeasure = [](const std::string& value) {
+        return static_cast<int>(value.size() * 12);
+    };
+    for (auto [w, h] : {std::pair{1090, 662}, std::pair{1366, 768}, std::pair{1372, 805},
+                        std::pair{1920, 1080}}) {
+        const auto panel = CharStats::PanelSize(w, h, 25, 18, true);
+        const int margin = CharStats::PanelMargin(h);
+        const int gutter = (std::max)(6, margin / 2);
+        const int left = panel.first * 43 / 100 - 2 * margin - gutter;
+        const int right = panel.first - panel.first * 43 / 100 - 2 * margin - gutter;
+        const auto attrs = CharStats::FitStatColumns(left, gutter, 137, 65, 72);
+        const auto fight = CharStats::FitStatColumns(right, gutter, 164, 65, 72, 90);
+        const auto [caption, value] = CharStats::FitExperienceDisplay("Next exp level", "Next lvl.",
+                "670 / 1000 (67%)", left, gutter, xpMeasure);
+        if (attrs.label < 137 || attrs.base != 65 || attrs.total != 72
+            || fight.label < 164 || fight.rank != 90 || fight.base != 65 || fight.total != 72
+            || xpMeasure(caption) + xpMeasure(value) + gutter > left
+            || !value.ends_with("(67%)")) return 13;
+    }
+    const auto narrow = CharStats::FitStatColumns(168, 6, 90, 43, 46, 70);
+    if (narrow.rank != 0 || narrow.base != 43 || narrow.total != 46) return 14;
+    const auto [compactTitle, compactProgress] = CharStats::FitExperienceDisplay("Next exp level", "Next lvl.",
+            "670 / 1000 (67%)", 300, 8, xpMeasure);
+    if (compactTitle != "Next lvl." || compactProgress != "670/1000 (67%)") return 15;
+    std::cout << "Extended status: native Base/Total, XP layout, training prices and stock fallback verified\n";
 }

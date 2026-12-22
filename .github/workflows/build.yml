@@ -1,4 +1,4 @@
-name: Build CharStats trainer tooltip candidate
+name: Build CharStats status panels
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
           Copy-Item MOUSE-TEST.md release/
       - uses: actions/upload-artifact@v4
         with:
-          name: G2NRcharstats-archolos-training-0.1.8
+          name: G2NRcharstats-archolos-status-0.1.9
           path: |
             release/G2NRcharstats.vdf
             release/MOUSE-TEST.md

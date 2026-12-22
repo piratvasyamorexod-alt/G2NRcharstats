@@ -20,7 +20,11 @@ inline std::pair<int, int> PanelSize(int screenWidth, int screenHeight, int font
                                       bool extended = false) {
     const int margin = PanelMargin(screenHeight);
     const int line = LineHeight(fontHeight);
-    const int width = (std::min)(screenWidth * 92 / 100, screenHeight * 98 / 100);
+    const int aspectWidth = screenHeight * 98 / 100;
+    // Large classic fonts need a genuinely wider area for the two numeric
+    // columns. Keep the existing width whenever the height-based size fits.
+    const int minimumStatWidth = extended ? (std::max)(12, fontHeight) * 32 : 0;
+    const int width = (std::min)(screenWidth * 92 / 100, (std::max)(aspectWidth, minimumStatWidth));
     const int height = (std::min)(screenHeight * (extended ? 86 : 70) / 100,
                                  3 * margin + 2 + (rows + 1) * line);
     return {width, height};
@@ -88,6 +92,98 @@ inline void JoinSupplementalProtection(std::vector<Cell>& cells) {
 }
 
 using Row = std::vector<const Cell*>;
+
+enum class NativeStatGroup { Attributes, Fighting };
+
+struct NativeStatRow {
+    NativeStatGroup group;
+    std::string_view label, base, total, rank;
+};
+
+inline constexpr std::array NativeStatRows{
+    NativeStatRow{NativeStatGroup::Attributes, "MENU_ITEM_ATTRIBUTE_1_TITLE",
+        "MENU_ITEM_ATTRIBUTE_1_BASE", "MENU_ITEM_ATTRIBUTE_1", {}},
+    NativeStatRow{NativeStatGroup::Attributes, "MENU_ITEM_ATTRIBUTE_2_TITLE",
+        "MENU_ITEM_ATTRIBUTE_2_BASE", "MENU_ITEM_ATTRIBUTE_2", {}},
+    NativeStatRow{NativeStatGroup::Attributes, "MENU_ITEM_ATTRIBUTE_3_TITLE",
+        "MENU_ITEM_ATTRIBUTE_3_BASE", "MENU_ITEM_ATTRIBUTE_3", {}},
+    NativeStatRow{NativeStatGroup::Fighting, "MENU_ITEM_TALENT_1_TITLE",
+        "MENU_ITEM_TALENT_1_BASE", "MENU_FIGHT_1H", "MENU_ITEM_TALENT_1_SKILL"},
+    NativeStatRow{NativeStatGroup::Fighting, "MENU_ITEM_TALENT_2_TITLE",
+        "MENU_ITEM_TALENT_2_BASE", "MENU_FIGHT_2H", "MENU_ITEM_TALENT_2_SKILL"},
+    NativeStatRow{NativeStatGroup::Fighting, "MENU_ITEM_TALENT_3_TITLE",
+        "MENU_ITEM_TALENT_3_BASE", "MENU_FIGHT_BOW", "MENU_ITEM_TALENT_3_SKILL"},
+    NativeStatRow{NativeStatGroup::Fighting, "MENU_ITEM_TALENT_4_TITLE",
+        "MENU_ITEM_TALENT_4_BASE", "MENU_FIGHT_CBOW", "MENU_ITEM_TALENT_4_SKILL"},
+    NativeStatRow{NativeStatGroup::Attributes, "MENU_ITEM_ATTRIBUTE_4_TITLE",
+        "MENU_ITEM_ATTRIBUTE_4_BASE", "MENU_ITEM_ATTRIBUTE_4", {}},
+};
+
+inline const NativeStatRow* FindNativeStatRow(std::string_view id) {
+    const auto match = std::find_if(NativeStatRows.begin(), NativeStatRows.end(),
+        [&](const NativeStatRow& stat) { return stat.label == id; });
+    return match == NativeStatRows.end() ? nullptr : &*match;
+}
+
+inline const Cell* RowCell(const Row& row, std::string_view id) {
+    const auto cell = std::find_if(row.begin(), row.end(), [&](const Cell* c) { return c->id == id; });
+    return cell == row.end() ? nullptr : *cell;
+}
+
+// The original menu leaves an equal Base cell empty. Reinsert it adjacent to
+// its exact total, rather than pairing it with a different row by position.
+inline void SetNativeBaseCell(std::vector<Cell>& cells, const NativeStatRow& stat, std::string value) {
+    const auto base = std::find_if(cells.begin(), cells.end(), [&](const Cell& c) { return c.id == stat.base; });
+    if (base != cells.end()) {
+        if (value.empty()) cells.erase(base);
+        else base->text = std::move(value);
+        return;
+    }
+    const auto total = std::find_if(cells.begin(), cells.end(), [&](const Cell& c) { return c.id == stat.total; });
+    if (!value.empty() && total != cells.end()) {
+        cells.push_back({total->x - 1, total->y, std::string(stat.base), std::move(value), false, false});
+    }
+}
+
+struct StatColumnWidths {
+    int label, base, total, rank;
+};
+
+inline StatColumnWidths FitStatColumns(int width, int gutter, int labelNeed, int baseNeed,
+                                       int totalNeed, int rankNeed = 0) {
+    width = (std::max)(0, width);
+    gutter = std::clamp(gutter, 0, width / 4);
+    // Keep room for a recognizable label while giving both numbers priority.
+    const int minimumLabel = std::clamp(labelNeed, 0, width / 4);
+    int room = width - 2 * gutter - minimumLabel;
+    const int total = std::clamp(totalNeed, 0, room);
+    room -= total;
+    const int base = std::clamp(baseNeed, 0, room);
+    int label = width - 2 * gutter - base - total;
+    // At narrow widths preserve both values and the label first. Full weapon
+    // rank remains in the tooltip if it would otherwise be reduced to dots.
+    const int rank = rankNeed > 0 && rankNeed + gutter <= label - labelNeed ? rankNeed : 0;
+    if (rank) label -= rank + gutter;
+    return {label, base, total, rank};
+}
+
+inline std::string CompactExperienceText(std::string value) {
+    if (const auto slash = value.find(" / "); slash != std::string::npos) {
+        value.replace(slash, 3, "/");
+    }
+    return value;
+}
+
+template<class Measure>
+std::pair<std::string, std::string> FitExperienceDisplay(std::string caption, std::string shortCaption,
+                                                         std::string progress, int width, int gutter,
+                                                         Measure&& measure) {
+    if (measure(caption) + gutter + measure(progress) > width)
+        progress = CompactExperienceText(std::move(progress));
+    if (measure(caption) + gutter + measure(progress) > width)
+        caption = std::move(shortCaption);
+    return {std::move(caption), std::move(progress)};
+}
 
 struct Pane {
     std::vector<Row> rows;

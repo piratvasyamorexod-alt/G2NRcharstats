@@ -182,6 +182,38 @@ bool VerifiedNativeBody(const char* name, unsigned arity, std::size_t length,
     return hash == supported[0] || hash == supported[1];
 }
 
+void RestoreVerifiedArcholosBase(std::vector<Cell>& cells, const oCNpc& hero,
+                                bool verifiedPeakCounters) {
+    // STATUSSCREENSHOW_HOOK reads precisely AIVAR 81–87. It leaves equality
+    // blank. Here both columns are displayed deliberately, including equality.
+    const auto peak = ScriptInt("PEAK_ISACTIVE");
+    for (std::size_t i = 0; i < CharStats::ArcholosTrainingStats.size(); ++i) {
+        const auto& training = CharStats::ArcholosTrainingStats[i];
+        const auto& stat = CharStats::NativeStatRows[i];
+        if (ScriptInt(training.scriptCounter) != training.counter) continue;
+        const bool weapon = stat.group == CharStats::NativeStatGroup::Fighting;
+        std::optional<int> base = hero.aiscriptvars[training.counter];
+        if (weapon && peak && *peak == 1) {
+            const auto delta = verifiedPeakCounters
+                ? ScriptInt(CharStats::PeakTrainingDeltas[i - 3]) : std::nullopt;
+            base = delta ? CharStats::OriginalBaseDuringPeak(*base, *delta) : std::nullopt;
+        }
+        CharStats::SetNativeBaseCell(cells, stat, base && *base >= 0
+            ? std::to_string(*base) + (weapon ? "%" : "") : std::string{});
+    }
+
+    // HP's native Base is not an LP stat; it is the original max HP reference
+    // computed by the same status script before comparing actual maximum HP.
+    const auto earnedHp = ScriptInt("COUNTHOWMANYHPPERLEVEL");
+    const auto shrineCost = ScriptInt("BELIARSHRINECOST");
+    if (earnedHp && shrineCost) {
+        const auto hp = static_cast<long long>(*earnedHp) + 40 - *shrineCost;
+        if (hp >= 0 && hp <= 0x7FFFFFFF) {
+            CharStats::SetNativeBaseCell(cells, CharStats::NativeStatRows.back(), std::to_string(hp));
+        }
+    }
+}
+
 bool VerifiedPeakTrainingCounters() {
     // Exact 2.0 and 2.0.1 apply/remove pair. No script is run or modified.
     return VerifiedNativeBody("SPELL_CAST_PEAK", 0, 623, {0xc7006696, 0x3217f887})
@@ -381,7 +413,8 @@ std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian,
         add(L"База для обучения:", "Training base:", base, unit);
         const auto fightCap = weapon && archolosWeaponPrice ? ScriptInt("FIGHTCAP") : std::nullopt;
         const int effective = fightCap && *fightCap > 0 ? (std::min)(current, *fightCap) : current;
-        add(L"С бонусами:", "Current with bonuses:", effective, unit);
+        if (index == 2) add(L"Макс. мана с бонусами:", "Maximum mana with bonuses:", effective, unit);
+        else add(L"С бонусами:", "Current with bonuses:", effective, unit);
         const auto hardcoreTeaching = weapon ? ScriptInt("HARDCORE_TEACHING") : std::optional<int>(0);
         if (!(weapon ? archolosWeaponPrice : archolosAttributePrice)
             || !hardcoreTeaching || (*hardcoreTeaching != 0 && *hardcoreTeaching != 1)) break;
@@ -480,7 +513,7 @@ class StatsPanel : public zCView {
     std::array<std::vector<Cell>, 2> pages;
     int activePage = 0, maxLines = 0;
     bool paged = false, initialized = false;
-    bool extendedNativeStatus = false;
+    bool extendedNativeStatus = false, verifiedNativeBaseColumns = false;
     bool archolosAttributePrice = false, archolosWeaponPrice = false;
     bool verifiedPeakCounters = false;
     std::optional<int> weaponTeacherLimit;
@@ -499,13 +532,14 @@ class StatsPanel : public zCView {
     int divider = 0;
     int headerY = 0;
     bool dirty = true;
-    bool hasCyrillicFont = false;
+    bool hasCyrillicFont = false, nativeStatusPolish = false;
     bool odyssee = false, standardTraining = false;
 
     struct HintRow {
         Box bounds;
         Hint hint;
         const Cell* title;
+        const Cell* rank = nullptr;
     };
     std::vector<HintRow> hintRows;
     const HintRow* hovered = nullptr;
@@ -557,49 +591,98 @@ class StatsPanel : public zCView {
             box.right -= gutter;
         }
 
-        std::vector<int> valueWidths;
-        for (const auto& row : pane.rows) {
-            if (row.size() <= 1) continue;
-            valueWidths.resize((std::max)(valueWidths.size(), row.size() - 1));
-            for (std::size_t j = 0; j + 1 < row.size(); ++j) {
-                auto& width = valueWidths[j];
-                width = (std::max)(width, Width(row[row.size() - 1 - j]->text));
+        const auto findWidths = [&](const CharStats::Row* only) {
+            std::vector<int> widths;
+            for (const auto& row : pane.rows) {
+                if ((only && &row != only) || row.size() <= 1) continue;
+                widths.resize((std::max)(widths.size(), row.size() - 1));
+                for (std::size_t j = 0; j + 1 < row.size(); ++j) {
+                    widths[j] = (std::max)(widths[j], Width(row[row.size() - 1 - j]->text));
+                }
             }
-        }
-        int totalWidth = 0;
-        for (int width : valueWidths) totalWidth += width + gutter;
-        const int available = (std::max)(1, box.Width() * 51 / 100);
-        if (totalWidth > available) {
-            for (int& width : valueWidths) width = (std::max)(1, width * available / totalWidth);
+            int total = 0;
+            for (const int width : widths) total += width + gutter;
+            const int available = (std::max)(1, box.Width() * (only ? 70 : 51) / 100);
+            if (total > available) {
+                for (int& width : widths) width = (std::max)(1, width * available / total);
+            }
+            return widths;
+        };
+
+        // Preserve the established stock/Odyssee layout. Archolos has a long
+        // standalone XP value that must not squeeze unrelated numeric cells.
+        const auto oldWidths = extendedNativeStatus ? std::vector<int>{} : findWidths(nullptr);
+        const auto baseTitle = MenuText(hasCyrillicFont, L"База", nativeStatusPolish ? "Baza" : "Base");
+        const auto totalTitle = MenuText(hasCyrillicFont, L"Итого", nativeStatusPolish ? "Razem" : "Total");
+        const auto group = index == 0 ? CharStats::NativeStatGroup::Attributes
+                                      : CharStats::NativeStatGroup::Fighting;
+        int baseNeed = Width(baseTitle), totalNeed = Width(totalTitle);
+        if (verifiedNativeBaseColumns) {
+            for (const auto& row : pane.rows) {
+                const auto* stat = CharStats::FindNativeStatRow(row.front()->id);
+                if (!stat || stat->group != group) continue;
+                if (const auto* base = CharStats::RowCell(row, stat->base)) baseNeed = (std::max)(baseNeed, Width(base->text));
+                if (const auto* total = CharStats::RowCell(row, stat->total)) totalNeed = (std::max)(totalNeed, Width(total->text));
+            }
         }
 
         const int labelHeight = (std::min)(line, GetFont()->GetFontY());
         for (int i = first[index]; i < rows && i < first[index] + visible; ++i) {
             const auto& row = pane.rows[i];
+            const auto* label = row.front();
             const int y = box.top + (i - first[index]) * line;
-            if (row.front()->heading && i != first[index]) {
+            if (label->heading && i != first[index]) {
                 sectionRules.push_back({box.left, y - 2, box.right, y - 1});
             }
-            int valueX = box.right;
-            for (std::size_t j = 0; j + 1 < row.size(); ++j) {
-                const auto* value = row[row.size() - 1 - j];
-                const auto color = extendedNativeStatus && value->id.ends_with("_BASE") ? BronzeInk : ValueInk;
-                Text(valueX, y, value->text, valueWidths[j], color, true);
-                valueX -= valueWidths[j] + gutter;
-            }
-            const auto* label = row.front();
-            const int labelWidth = Text(box.left, y, label->text, valueX - box.left,
-                                        label->heading ? BronzeInk : TextInk);
-            if (index == 0 && nativeXp && label->id == "MENU_ITEM_LEVEL_NEXT_TITLE") {
-                const auto width = (std::min)(Width(row.back()->text), box.Width() / 2);
-                xpTrack = {box.right - width, y + labelHeight + 1, box.right,
-                           (std::min)(y + line, box.bottom) - 1};
+            const auto* stat = verifiedNativeBaseColumns ? CharStats::FindNativeStatRow(label->id) : nullptr;
+            const auto* total = stat ? CharStats::RowCell(row, stat->total) : nullptr;
+            const auto* rank = stat && !stat->rank.empty() ? CharStats::RowCell(row, stat->rank) : nullptr;
+            const bool columnHeading = verifiedNativeBaseColumns
+                && label->id == (index == 0 ? "MENU_ITEM_ATTRIBUTE_HEADING" : "MENU_ITEM_FIGHT_HEADING");
+
+            int labelWidth = 0;
+            if (columnHeading || (stat && total)) {
+                const auto widths = CharStats::FitStatColumns(box.Width(), gutter, Width(label->text),
+                    baseNeed, totalNeed, rank ? Width(rank->text) : 0);
+                const int totalX = box.right;
+                const int baseX = totalX - widths.total - gutter;
+                const auto* base = stat ? CharStats::RowCell(row, stat->base) : nullptr;
+                Text(totalX, y, columnHeading ? totalTitle : total->text, widths.total,
+                     columnHeading ? BronzeInk : ValueInk, true);
+                Text(baseX, y, columnHeading ? baseTitle : base ? base->text : "-", widths.base, BronzeInk, true);
+                if (rank && widths.rank) {
+                    Text(baseX - widths.base - gutter, y, rank->text, widths.rank, TextInk, true);
+                }
+                labelWidth = Text(box.left, y, label->text, widths.label, label->heading ? BronzeInk : TextInk);
+            } else if (extendedNativeStatus && label->id == "MENU_ITEM_LEVEL_NEXT_TITLE" && row.size() == 2) {
+                const auto [caption, progress] = CharStats::FitExperienceDisplay(label->text,
+                    MenuText(hasCyrillicFont, L"След. ур.", nativeStatusPolish ? "Nast. poz." : "Next lvl."),
+                    row.back()->text, box.Width(), gutter, [this](const std::string& value) { return Width(value); });
+                const int progressWidth = (std::min)(Width(progress), (std::max)(0, box.Width() - gutter));
+                labelWidth = Text(box.left, y, caption, box.Width() - progressWidth - gutter, TextInk);
+                Text(box.right, y, progress, progressWidth, ValueInk, true);
+                if (nativeXp) {
+                    xpTrack = {box.right - progressWidth, y + labelHeight + 1, box.right,
+                               (std::min)(y + line, box.bottom) - 1};
+                }
+            } else {
+                const auto rowWidths = extendedNativeStatus ? findWidths(&row) : std::vector<int>{};
+                const auto& widths = extendedNativeStatus ? rowWidths : oldWidths;
+                int valueX = box.right;
+                for (std::size_t j = 0; j + 1 < row.size(); ++j) {
+                    const auto* value = row[row.size() - 1 - j];
+                    const auto color = extendedNativeStatus && value->id.ends_with("_BASE") ? BronzeInk : ValueInk;
+                    Text(valueX, y, value->text, widths[j], color, true);
+                    valueX -= widths[j] + gutter;
+                }
+                labelWidth = Text(box.left, y, label->text, valueX - box.left,
+                                  label->heading ? BronzeInk : TextInk);
             }
             if (labelWidth <= 0) continue;
             if (const auto hint = StatForHint(label->id, odyssee, standardTraining, extendedNativeStatus)) {
                 const int right = hint->stat == HintStat::ArcholosTraining ? box.right : box.left + labelWidth;
                 hintRows.push_back({{box.left, y, right, (std::min)(box.bottom, y + labelHeight)},
-                                    *hint, label});
+                                    *hint, label, rank});
             }
         }
     }
@@ -678,9 +761,12 @@ class StatsPanel : public zCView {
     }
 
     void BuildHint(const HintRow& row, oCNpc& hero) {
-        const auto details = HintLines(row.hint, hero, hasCyrillicFont,
+        auto details = HintLines(row.hint, hero, hasCyrillicFont,
                                        archolosAttributePrice, archolosWeaponPrice,
                                        verifiedPeakCounters, weaponTeacherLimit);
+        if (row.rank) {
+            details.insert(details.begin(), MenuText(hasCyrillicFont, L"Владение: ", "Rank: ") + row.rank->text);
+        }
         if (details.empty() || !solid.backTex) return;
         const int padding = (std::max)(8, CharStats::PanelMargin(screen->psizey) / 2);
         const int line = CharStats::LineHeight(GetFont()->GetFontY());
@@ -774,9 +860,17 @@ public:
             archolosAttributePrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTATTRIBUTE", 1827, 0x2e28305c);
             archolosWeaponPrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTTALENT", 8633, 0x0af1182c);
             verifiedPeakCounters = VerifiedPeakTrainingCounters();
+            verifiedNativeBaseColumns = VerifiedNativeBody("STATUSSCREENSHOW_HOOK", 0, 4488, {0xa242cd1b, 0x35e276f4})
+                && std::ranges::all_of(CharStats::ArcholosTrainingStats, [](const auto& stat) {
+                    return ScriptInt(stat.scriptCounter) == stat.counter;
+                });
+            if (verifiedNativeBaseColumns && oCNpc::player) {
+                RestoreVerifiedArcholosBase(pages[0], *oCNpc::player, verifiedPeakCounters);
+            }
             if (archolosWeaponPrice) weaponTeacherLimit = NativeWeaponTeacherLimit();
             const auto title = std::ranges::find(pages[0], "MENU_ITEM_STATUS_HEADING", &Cell::id);
-            const bool polish = title != pages[0].end() && title->text.starts_with("POSTA");
+            nativeStatusPolish = title != pages[0].end() && title->text.starts_with("POSTA");
+            const bool polish = nativeStatusPolish;
             extendedHeadings.guild.text = MenuText(hasCyrillicFont, L"Гильдия", polish ? "Gildia" : "Guild");
             extendedHeadings.utility.text = MenuText(hasCyrillicFont, L"РЕМЁСЛА И УМЕНИЯ",
                                                     polish ? "SPECJALIZACJE" : "CRAFTS & UTILITY");
@@ -793,10 +887,13 @@ public:
 
     void RefreshExtended(oCMenu_Status& menu) {
         if (!extendedNativeStatus) return;
-        // The script fills the menu after construction; copy what it displays,
-        // never call its hook again or infer values from another mod's counters.
+        // The script fills the menu after construction. Copy the native totals
+        // and restore only the identified omitted Base values, without executing scripts.
         if (auto latest = Capture(menu, nullptr, 0); latest && !latest->empty()) {
             CharStats::JoinSupplementalProtection(*latest);
+            if (verifiedNativeBaseColumns && oCNpc::player) {
+                RestoreVerifiedArcholosBase(*latest, *oCNpc::player, verifiedPeakCounters);
+            }
             if (*latest != pages[0]) {
                 ClearHover();
                 hintRows.clear();
