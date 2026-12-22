@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -15,11 +16,13 @@ inline bool VisibleOnPage(bool nativeVisible, int hideOnPage, int page) {
 inline int PanelMargin(int screenHeight) { return std::clamp(screenHeight / 46, 12, 29); }
 inline int LineHeight(int fontHeight) { return (std::max)(12, fontHeight) + 4; }
 
-inline std::pair<int, int> PanelSize(int screenWidth, int screenHeight, int fontHeight, int rows) {
+inline std::pair<int, int> PanelSize(int screenWidth, int screenHeight, int fontHeight, int rows,
+                                      bool extended = false) {
     const int margin = PanelMargin(screenHeight);
     const int line = LineHeight(fontHeight);
     const int width = (std::min)(screenWidth * 92 / 100, screenHeight * 98 / 100);
-    const int height = (std::min)(screenHeight * 70 / 100, 3 * margin + 2 + (rows + 1) * line);
+    const int height = (std::min)(screenHeight * (extended ? 86 : 70) / 100,
+                                 3 * margin + 2 + (rows + 1) * line);
     return {width, height};
 }
 
@@ -51,6 +54,26 @@ inline int ProgressPixels(int progress, int maximum, int width) {
     return static_cast<int>(static_cast<long long>(std::clamp(progress, 0, maximum)) * width / maximum);
 }
 
+// Archolos draws these through two independent views, outside MENU_STATUS.
+// The resource manager can expose the source or compiled name, with or without a path.
+inline bool IsExtendedExperienceTexture(std::string_view name) {
+    if (const auto slash = name.find_last_of("/\\"); slash != std::string_view::npos)
+        name.remove_prefix(slash + 1);
+    const auto equals = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char c, char d) {
+            return (c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c) == d;
+        });
+    };
+    for (const std::string_view stem : {"BAR_EXPSTATUS", "BAR_EXPSTATUS_BACK"}) {
+        if (name.size() >= stem.size() && equals(name.substr(0, stem.size()), stem)) {
+            const auto suffix = name.substr(stem.size());
+            if (suffix.empty() || equals(suffix, ".TGA") || equals(suffix, "-C.TEX")
+                || equals(suffix, ".TEX") || equals(suffix, "-C")) return true;
+        }
+    }
+    return false;
+}
+
 // These are fragments of a single native value, not separate stat columns.
 inline void JoinSupplementalProtection(std::vector<Cell>& cells) {
     for (const std::string base : {"MENU_ITEM_ARMOR_3_BASE", "MENU_ITEM_ARMOR_4_BASE"}) {
@@ -72,9 +95,28 @@ struct Pane {
     const Cell* page = nullptr;
 };
 
-inline std::array<Pane, 2> MakePanes(const std::vector<Cell>& cells) {
+struct ExtendedHeadings {
+    Cell guild{0, 0, "G2NRS_GUILD_TITLE", "Guild", false, false};
+    Cell utility{0, 0, "G2NRS_UTILITY_HEADING", "CRAFTS & UTILITY", true, false};
+    Cell magic{0, 0, "G2NRS_MAGIC_HEADING", "MAGIC", true, false};
+};
+
+inline int ExtendedSkillGroup(std::string_view label) {
+    if (label == "MENU_ITEM_FIGHT_HEADING" || label == "MENU_ITEM_TALENT_1_TITLE"
+        || label == "MENU_ITEM_TALENT_2_TITLE" || label == "MENU_ITEM_TALENT_3_TITLE"
+        || label == "MENU_ITEM_TALENT_4_TITLE") return 0;
+    if (label.starts_with("MENU_ITEM_MANAREGEN_") || label.starts_with("MENU_ITEM_TALENT_7_")
+        || label.starts_with("MENU_ITEM_MAGIC_")) return 2;
+    return 1;
+}
+
+inline std::array<Pane, 2> MakePanes(const std::vector<Cell>& cells,
+                                    const ExtendedHeadings* extended = nullptr) {
     std::array<Pane, 2> panes;
     std::array<std::vector<const Cell*>, 2> columns;
+    const Cell* progressLabel = nullptr;
+    const Cell* progressValue = nullptr;
+    const Cell* guildValue = nullptr;
     const auto right = std::find_if(cells.begin(), cells.end(), [](const Cell& cell) {
         return cell.id == "MENU_ITEM_TALENT_1_TITLE"
             || cell.id == "MENU_ITEM_TALENTS_HEADING"
@@ -86,6 +128,21 @@ inline std::array<Pane, 2> MakePanes(const std::vector<Cell>& cells) {
     const bool split = right != cells.end() && left != cells.end() && right->x > left->x;
 
     for (const auto& cell : cells) {
+        if (extended) {
+            if (cell.id == "MENU_ITEM_LEVEL_BADGE") continue;
+            if (cell.id == "MENU_ITEM_LEVEL_NEXT_TITLE") {
+                progressLabel = &cell;
+                continue;
+            }
+            if (cell.id == "MENU_ITEM_LEVEL_NEXT") {
+                progressValue = &cell;
+                continue;
+            }
+            if (cell.id == "MENU_ITEM_PLAYERGUILD") {
+                guildValue = &cell;
+                continue;
+            }
+        }
         const auto index = split && cell.x >= right->x ? 1 : 0;
         if (cell.choice) {
             panes[index].page = &cell;
@@ -113,6 +170,30 @@ inline std::array<Pane, 2> MakePanes(const std::vector<Cell>& cells) {
             std::stable_sort(row.begin(), row.end(), [](const Cell* a, const Cell* b) {
                 return a->x < b->x;
             });
+        }
+    }
+    if (extended) {
+        auto& character = panes[0].rows;
+        if (guildValue) character.insert(character.begin(), {&extended->guild, guildValue});
+        if (progressLabel && progressValue) {
+            const auto exp = std::find_if(character.begin(), character.end(), [](const Row& row) {
+                return row.front()->id == "MENU_ITEM_EXP_TITLE";
+            });
+            character.insert(exp == character.end() ? exp : exp + 1, {progressLabel, progressValue});
+        }
+
+        auto& skills = panes[1].rows;
+        std::array<std::vector<Row>, 3> groups;
+        for (auto& row : skills) {
+            const auto classification = ExtendedSkillGroup(row.front()->id);
+            groups[classification].push_back(std::move(row));
+        }
+        skills.clear();
+        for (std::size_t i = 0; i < groups.size(); ++i) {
+            if (groups[i].empty()) continue;
+            if (i == 1) skills.push_back({&extended->utility});
+            if (i == 2) skills.push_back({&extended->magic});
+            for (auto& row : groups[i]) skills.push_back(std::move(row));
         }
     }
     return panes;

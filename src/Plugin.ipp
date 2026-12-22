@@ -358,6 +358,7 @@ class StatsPanel : public zCView {
     int activePage = 0, maxLines = 0;
     bool paged = false, initialized = false;
     bool extendedNativeStatus = false;
+    CharStats::ExtendedHeadings extendedHeadings;
     std::optional<std::pair<int, int>> nativeXp;
     Box xpTrack{};
     Box bounds;
@@ -384,6 +385,10 @@ class StatsPanel : public zCView {
     const HintRow* hovered = nullptr;
     bool hintPrepared = false;
     Box hintBox;
+
+    std::array<Pane, 2> Panes(const std::vector<Cell>& cells) const {
+        return CharStats::MakePanes(cells, extendedNativeStatus ? &extendedHeadings : nullptr);
+    }
 
     int Width(const std::string& text) {
         return GetFont()->GetFontX(zSTRING(text.c_str()));
@@ -457,6 +462,9 @@ class StatsPanel : public zCView {
             const auto* label = row.front();
             const int labelWidth = Text(box.left, y, label->text, valueX - box.left,
                                         label->heading ? BronzeInk : TextInk);
+            if (index == 0 && nativeXp && label->id == "MENU_ITEM_LEVEL_NEXT_TITLE") {
+                xpTrack = {box.left, y + labelHeight + 1, box.right, (std::min)(y + line, box.bottom) - 1};
+            }
             if (labelWidth <= 0) continue;
             if (const auto hint = StatForHint(label->id, odyssee, standardTraining)) {
                 hintRows.push_back({{box.left, y, box.left + labelWidth, (std::min)(box.bottom, y + labelHeight)},
@@ -476,7 +484,7 @@ class StatsPanel : public zCView {
         sectionRules.clear();
         xpTrack = {};
         scrollLimit = {};
-        const auto panes = CharStats::MakePanes(pages[activePage]);
+        const auto panes = Panes(pages[activePage]);
         const int margin = CharStats::PanelMargin(screen->psizey);
         const int line = CharStats::LineHeight(GetFont()->GetFontY());
         const int gutter = (std::max)(6, margin / 2);
@@ -507,11 +515,6 @@ class StatsPanel : public zCView {
                      (std::min)(right, closeButton.left) - left - gutter, BronzeInk);
             }
             bodies[i] = {left, headerY + gutter, right, bounds.bottom - margin};
-            if (i == 0 && nativeXp && bodies[i].Height() >= 3 * line) {
-                const int barHeight = (std::max)(3, line / 5);
-                xpTrack = {left, bodies[i].bottom - barHeight, right, bodies[i].bottom};
-                bodies[i].bottom = xpTrack.top - gutter;
-            }
             PaintPane(pane, i, bodies[i], line, gutter);
         }
     }
@@ -634,8 +637,16 @@ public:
             return cell.heading && (std::count_if(cell.text.begin(), cell.text.end(),
                 [](unsigned char c) { return c >= 0xC0; }) * 2 > static_cast<int>(cell.text.size()));
         });
+        if (extendedNativeStatus) {
+            const auto title = std::ranges::find(pages[0], "MENU_ITEM_STATUS_HEADING", &Cell::id);
+            const bool polish = title != pages[0].end() && title->text.starts_with("POSTA");
+            extendedHeadings.guild.text = MenuText(hasCyrillicFont, L"Гильдия", polish ? "Gildia" : "Guild");
+            extendedHeadings.utility.text = MenuText(hasCyrillicFont, L"РЕМЁСЛА И УМЕНИЯ",
+                                                    polish ? "SPECJALIZACJE" : "CRAFTS & UTILITY");
+            extendedHeadings.magic.text = MenuText(hasCyrillicFont, L"МАГИЯ", polish ? "MAGIA" : "MAGIC");
+        }
         for (const auto& page : pages) {
-            for (const auto& pane : CharStats::MakePanes(page)) {
+            for (const auto& pane : Panes(page)) {
                 maxLines = (std::max)(maxLines, static_cast<int>(pane.rows.size()));
             }
         }
@@ -654,7 +665,7 @@ public:
                 hintRows.clear();
                 pages[0] = std::move(*latest);
                 maxLines = 0;
-                for (const auto& pane : CharStats::MakePanes(pages[0])) {
+                for (const auto& pane : Panes(pages[0])) {
                     maxLines = (std::max)(maxLines, static_cast<int>(pane.rows.size()));
                 }
                 dirty = true;
@@ -671,7 +682,7 @@ public:
     bool Update(bool besideDialogue) {
         if (!initialized || !screen || screen->psizex < 320 || screen->psizey < 240) return false;
         const auto [width, height] = CharStats::PanelSize(screen->psizex, screen->psizey,
-                                                        GetFont()->GetFontY(), maxLines);
+                                                        GetFont()->GetFontY(), maxLines, extendedNativeStatus);
         const auto [top, panelHeight] = CharStats::PanelVertical(screen->psizey, height, besideDialogue);
         const Box next{(screen->psizex - width) / 2, top,
                        (screen->psizex + width) / 2, top + panelHeight};
@@ -687,6 +698,7 @@ public:
     bool CloseAt(POINT p) const { return closeButton.Contains(p); }
     void UpdateHover(std::optional<POINT> p) { closeHovered = p && CloseAt(*p); }
     bool HasPages() const { return paged; }
+    bool HasExtendedNativeStatus() const { return extendedNativeStatus; }
 
     std::optional<int> PageAt(POINT p) const {
         for (int i = 0; i < 2; ++i) {
@@ -801,6 +813,7 @@ class StatusSession {
     StatsMouse::StatsPointer cursor;
     RECT client{};
     bool opened = false, ready = false, closing = false, listening = false, cursorActive = false;
+    bool drawingPanel = false;
     bool centerOnOpen = true, leftDown = false, rightDown = false;
     StatsMouse::MouseHandoff handoff;
 
@@ -925,7 +938,15 @@ public:
     }
 
     bool ReplaceDraw(zCView* native) {
-        if (native != primary.m_pWindow) return false;
+        if (native != primary.m_pWindow) {
+            if (!drawingPanel || !panel.HasExtendedNativeStatus() || !native->backTex
+                || zCMenu::GetActive() != &primary || !primary.m_screenInitDone) return false;
+            // LeGo's experience bar belongs to independent views, not the native
+            // menu window. Let the script own their lifecycle; suppress drawing
+            // only these two exact textures while our replacement is visible.
+            const char* name = native->backTex->GetObjectName().ToChar();
+            return name && CharStats::IsExtendedExperienceTexture(name);
+        }
         // ScreenDone can change the active menu while the old window still draws.
         if (ready && (closing || primary.m_exitState != zCMenu::NONE)) return true;
         if (zCMenu::GetActive() != &primary || !primary.m_screenInitDone) return false;
@@ -940,7 +961,8 @@ public:
                 || dialogue.Mode == oCInformationManager::INFO_MGR_MODE_CHOICE);
         if (!ready) return false;
         panel.RefreshExtended(primary);
-        if (!panel.Update(besideDialogue)) return false;
+        drawingPanel = panel.Update(besideDialogue);
+        if (!drawingPanel) return false;
         POINT desktop{};
         const auto point = cursorActive && StatsMouse::HasFocus(window) && GetCursorPos(&desktop)
             ? ScreenPoint(desktop) : std::nullopt;
