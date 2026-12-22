@@ -11,3 +11,8 @@ add_executable(charstats_layout_test status_layout.cpp)
 target_compile_features(charstats_layout_test PRIVATE cxx_std_20)
 target_compile_definitions(charstats_layout_test PRIVATE NOMINMAX)
 add_test(NAME charstats-layout COMMAND charstats_layout_test)
+
+add_executable(charstats_archolos_training_test archolos_training.cpp)
+target_compile_features(charstats_archolos_training_test PRIVATE cxx_std_20)
+target_compile_definitions(charstats_archolos_training_test PRIVATE NOMINMAX)
+add_test(NAME charstats-archolos-training COMMAND charstats_archolos_training_test)

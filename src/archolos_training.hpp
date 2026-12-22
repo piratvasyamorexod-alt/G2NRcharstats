@@ -25,6 +25,17 @@ inline constexpr std::array ArcholosTrainingStats{
     ArcholosTrainingStat{"MENU_ITEM_TALENT_4_TITLE", "REAL_TALENT_CROSSBOW", 87},
 };
 
+inline constexpr std::array<const char*, 4> PeakTrainingDeltas{
+    "AIVAR_1H", "AIVAR_2H", "AIVAR_BOW", "AIVAR_CBOW"
+};
+
+// SPELL_CAST_PEAK records (100 - old value) before replacing the
+// training counter with 100. BUFF_PEAK_REMOVE subtracts that same delta.
+inline std::optional<int> OriginalBaseDuringPeak(int live, int delta) {
+    const auto old = static_cast<std::int64_t>(live) - delta;
+    return old < 0 || old > 10000 ? std::nullopt : std::optional<int>(static_cast<int>(old));
+}
+
 struct TrainingPrice {
     int onePoint;
     int fivePoints;
@@ -46,6 +57,50 @@ inline TrainingPrice ArcholosTrainingPrice(int base, bool weapon, bool hardcoreT
     }
     return {one, five,
         next == thresholds.end() ? std::nullopt : std::optional<int>(*next)};
+}
+
+inline std::uint32_t ReadCodeWord(std::span<const unsigned char> code, std::size_t offset) {
+    std::uint32_t value = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8)
+        value |= static_cast<std::uint32_t>(code[offset++]) << shift;
+    return value;
+}
+
+// For the profiled Archolos scripts, every stock trainer's last argument
+// is an immediate cap or the one typed VolFzacke cap constant. Refuse to
+// claim an overall limit when the call-site profile changes.
+inline std::optional<int> KnownArcholosWeaponTeacherLimit(
+    std::span<const unsigned char> code, std::uint32_t teachAddress,
+    std::uint32_t capSymbol, int capValue, unsigned expectedCalls = 200) {
+    constexpr std::array allowed{30, 40, 60, 75, 80, 90, 100};
+    if (!teachAddress || capValue != 100 || code.size() < 10) return std::nullopt;
+    unsigned count = 0;
+    int greatest = 0;
+    for (std::size_t i = 5; i <= code.size() - 5; ++i) {
+        if (code[i] != 61 || ReadCodeWord(code, i + 1) != teachAddress) continue;
+        const auto operand = ReadCodeWord(code, i - 4);
+        int limit = 0;
+        if (code[i - 5] == 64 && operand <= 100) {
+            limit = static_cast<int>(operand);
+            if (std::find(allowed.begin(), allowed.end(), limit) == allowed.end()) return std::nullopt;
+        } else if (code[i - 5] == 65 && operand == capSymbol) {
+            limit = capValue;
+        } else {
+            return std::nullopt;
+        }
+        greatest = (std::max)(greatest, limit);
+        ++count;
+    }
+    return count == expectedCalls && greatest == 100 ? std::optional<int>(greatest) : std::nullopt;
+}
+
+inline bool TrainingAmountReachable(int base, int amount, std::optional<int> limit) {
+    return amount > 0 && (!limit || static_cast<std::int64_t>(base) + amount <= *limit);
+}
+
+inline std::optional<int> ReachableTrainingThreshold(std::optional<int> threshold, std::optional<int> limit) {
+    // At the cap a trainer cannot buy the next point at the new price.
+    return threshold && (!limit || *threshold < *limit) ? threshold : std::nullopt;
 }
 
 // We recognize the two actual pricing routines in Archolos 2.0 and 2.0.1.

@@ -1,4 +1,4 @@
-name: Build CharStats mouse handoff candidate
+name: Build CharStats trainer tooltip candidate
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -7,7 +7,7 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: Test Windows x86 mouse handoff
+      - name: Test Windows x86 layout, input and training
         shell: powershell
         run: |
           cmake -S tests -B mouse-test -G "Visual Studio 17 2022" -A Win32
@@ -23,7 +23,7 @@ jobs:
           Copy-Item MOUSE-TEST.md release/
       - uses: actions/upload-artifact@v4
         with:
-          name: G2NRcharstats-dialogue-layout
+          name: G2NRcharstats-archolos-training-0.1.8
           path: |
             release/G2NRcharstats.vdf
             release/MOUSE-TEST.md

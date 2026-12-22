@@ -155,6 +155,49 @@ bool VerifiedArcholosTrainingRoutine(const char* name, int length, std::uint32_t
         static_cast<std::uint32_t>(start)) == expected;
 }
 
+std::span<const unsigned char> ReadScriptCode() {
+    if (!parser || !parser->compiled || !parser->stack.stack) return {};
+    const int size = parser->stack.GetDynSize();
+    if (size <= 0 || size > parser->stack.stacksize || size > 32 * 1024 * 1024) return {};
+    return {parser->stack.stack, static_cast<std::size_t>(size)};
+}
+
+std::optional<int> InternalRoutineAddress(const char* name, unsigned arity) {
+    auto* function = parser ? parser->GetSymbol(zSTRING(name)) : nullptr;
+    if (!function || function->type != zPAR_TYPE_FUNC || !function->HasFlag(zPAR_FLAG_CONST)
+        || function->HasFlag(zPAR_FLAG_EXTERNAL) || function->ele != arity) return {};
+    int start = -1;
+    function->GetStackPos(start, 0);
+    return start >= 0 ? std::optional<int>(start) : std::nullopt;
+}
+
+bool VerifiedNativeBody(const char* name, unsigned arity, std::size_t length,
+                        std::array<std::uint32_t, 2> supported) {
+    const auto body = ReadScriptCode();
+    const auto start = InternalRoutineAddress(name, arity);
+    if (!start || static_cast<std::size_t>(*start) > body.size()
+        || length > body.size() - *start) return false;
+    std::uint32_t hash = 2166136261u;
+    for (const auto byte : body.subspan(*start, length)) hash = (hash ^ byte) * 16777619u;
+    return hash == supported[0] || hash == supported[1];
+}
+
+bool VerifiedPeakTrainingCounters() {
+    // Exact 2.0 and 2.0.1 apply/remove pair. No script is run or modified.
+    return VerifiedNativeBody("SPELL_CAST_PEAK", 0, 623, {0xc7006696, 0x3217f887})
+        && VerifiedNativeBody("BUFF_PEAK_REMOVE", 1, 265, {0xa7d9c256, 0xc9f5582b});
+}
+
+std::optional<int> NativeWeaponTeacherLimit() {
+    if (!VerifiedNativeBody("B_TEACHFIGHTTALENTPERCENT", 5, 1359, {0x9d059330, 0x42034ec1})) return {};
+    const auto address = InternalRoutineAddress("B_TEACHFIGHTTALENTPERCENT", 5);
+    const int cap = parser->GetIndex(zSTRING("VOLFZACKE_LEARNING_LIMIT_TALENT"));
+    const auto value = ScriptInt("VOLFZACKE_LEARNING_LIMIT_TALENT");
+    auto* symbol = cap >= 0 ? parser->GetSymbol(cap) : nullptr;
+    if (!address || !value || !symbol || !symbol->HasFlag(zPAR_FLAG_CONST)) return {};
+    return CharStats::KnownArcholosWeaponTeacherLimit(ReadScriptCode(), *address, cap, *value);
+}
+
 bool VerifiedOdysseeDifficulty() {
     auto* function = parser ? parser->GetSymbol("DIFFICULTY_SELECT_FUNC") : nullptr;
     if (!function || function->type != zPAR_TYPE_FUNC || !function->HasFlag(zPAR_FLAG_CONST)) return false;
@@ -301,7 +344,8 @@ std::optional<std::string> NextOdysseeTalent(oCNpc& hero, bool strength, bool ru
 }
 
 std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian,
-                                   bool archolosAttributePrice, bool archolosWeaponPrice) {
+                                   bool archolosAttributePrice, bool archolosWeaponPrice, bool verifiedPeakCounters,
+                                    std::optional<int> weaponTeacherLimit) {
     std::vector<std::string> lines;
     const auto label = [russian](const wchar_t* ru, const char* en) { return MenuText(russian, ru, en); };
     const auto add = [&](const wchar_t* ru, const char* en, auto value, std::string suffix = {}) {
@@ -324,19 +368,42 @@ std::vector<std::string> HintLines(Hint hint, oCNpc& hero, bool russian,
         const int current = weapon ? hero.GetHitChance(weapons[index - static_cast<int>(attributes.size())])
                                    : hero.GetAttribute(attributes[index]);
         const char* unit = weapon ? "%" : "";
+        if (weapon && (archolosWeaponPrice || verifiedPeakCounters) && ScriptInt("PEAK_ISACTIVE") == 1) {
+            if (verifiedPeakCounters) {
+                const auto delta = ScriptInt(CharStats::PeakTrainingDeltas[index - attributes.size()]);
+                const auto before = delta ? CharStats::OriginalBaseDuringPeak(base, *delta) : std::nullopt;
+                if (before) add(L"Обучено без «Вершины»:", "Trained before Peak:", *before, unit);
+            }
+            add(L"Под действием «Вершины»:", "With Peak active:", current, unit);
+            lines.push_back(label(L"Цена обучения после окончания эффекта", "Training cost shown after Peak expires"));
+            break;
+        }
         add(L"База для обучения:", "Training base:", base, unit);
-        add(L"С бонусами:", "Current with bonuses:", current, unit);
+        const auto fightCap = weapon && archolosWeaponPrice ? ScriptInt("FIGHTCAP") : std::nullopt;
+        const int effective = fightCap && *fightCap > 0 ? (std::min)(current, *fightCap) : current;
+        add(L"С бонусами:", "Current with bonuses:", effective, unit);
         const auto hardcoreTeaching = weapon ? ScriptInt("HARDCORE_TEACHING") : std::optional<int>(0);
         if (!(weapon ? archolosWeaponPrice : archolosAttributePrice)
             || !hardcoreTeaching || (*hardcoreTeaching != 0 && *hardcoreTeaching != 1)) break;
+        const auto limit = weapon ? weaponTeacherLimit : std::nullopt;
+        if (!CharStats::TrainingAmountReachable(base, 1, limit)) {
+            add(L"Предел обучения достигнут:", "Training limit reached:", *limit, unit);
+            break;
+        }
         const auto price = CharStats::ArcholosTrainingPrice(base, weapon, *hardcoreTeaching == 1);
-        lines.push_back(label(L"Цена: +1", "Cost: +1") + unit + " = " + std::to_string(price.onePoint)
-            + ", +5" + unit + " = " + std::to_string(price.fivePoints) + label(L" ОО", " LP"));
-        if (price.nextThreshold) {
+        auto cost = label(L"Цена: +1", "Cost: +1") + unit + " = " + std::to_string(price.onePoint);
+        if (CharStats::TrainingAmountReachable(base, 5, limit)) {
+            cost += ", +5" + std::string(unit) + " = " + std::to_string(price.fivePoints);
+        }
+        lines.push_back(std::move(cost) + label(L" ОО", " LP"));
+        const auto next = CharStats::ReachableTrainingThreshold(price.nextThreshold, limit);
+        if (next) {
             const auto threshold = label(L" (при базе ", " (at base ")
-                + std::to_string(*price.nextThreshold) + unit + ")";
-            add(L"До подорожания:", "Until price increases:", *price.nextThreshold - base,
+                + std::to_string(*next) + unit + ")";
+            add(L"До подорожания:", "Until price increases:", *next - base,
                 (weapon ? label(L" п.п.", " pp") : std::string{}) + threshold);
+        } else if (limit) {
+            add(L"До предела обучения:", "To training limit:", *limit - base, label(L" п.п.", " pp"));
         } else {
             lines.push_back(label(L"Дальше цена не растёт", "No further price increases"));
         }
@@ -415,6 +482,8 @@ class StatsPanel : public zCView {
     bool paged = false, initialized = false;
     bool extendedNativeStatus = false;
     bool archolosAttributePrice = false, archolosWeaponPrice = false;
+    bool verifiedPeakCounters = false;
+    std::optional<int> weaponTeacherLimit;
     CharStats::ExtendedHeadings extendedHeadings;
     std::optional<std::pair<int, int>> nativeXp;
     Box xpTrack{};
@@ -610,7 +679,8 @@ class StatsPanel : public zCView {
 
     void BuildHint(const HintRow& row, oCNpc& hero) {
         const auto details = HintLines(row.hint, hero, hasCyrillicFont,
-                                       archolosAttributePrice, archolosWeaponPrice);
+                                       archolosAttributePrice, archolosWeaponPrice,
+                                       verifiedPeakCounters, weaponTeacherLimit);
         if (details.empty() || !solid.backTex) return;
         const int padding = (std::max)(8, CharStats::PanelMargin(screen->psizey) / 2);
         const int line = CharStats::LineHeight(GetFont()->GetFontY());
@@ -703,6 +773,8 @@ public:
         if (extendedNativeStatus) {
             archolosAttributePrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTATTRIBUTE", 1827, 0x2e28305c);
             archolosWeaponPrice = VerifiedArcholosTrainingRoutine("B_GETLEARNCOSTTALENT", 8633, 0x0af1182c);
+            verifiedPeakCounters = VerifiedPeakTrainingCounters();
+            if (archolosWeaponPrice) weaponTeacherLimit = NativeWeaponTeacherLimit();
             const auto title = std::ranges::find(pages[0], "MENU_ITEM_STATUS_HEADING", &Cell::id);
             const bool polish = title != pages[0].end() && title->text.starts_with("POSTA");
             extendedHeadings.guild.text = MenuText(hasCyrillicFont, L"Гильдия", polish ? "Gildia" : "Guild");
